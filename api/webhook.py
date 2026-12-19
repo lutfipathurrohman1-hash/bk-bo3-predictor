@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler
 import psycopg
 
 
-def telegram_send(chat_id, message):
+def send_telegram(chat_id, message):
     token = os.environ["BOT_TOKEN"]
     url = f"https://api.telegram.org/bot{token}/sendMessage"
 
@@ -23,10 +23,7 @@ def telegram_send(chat_id, message):
     )
 
     with urllib.request.urlopen(request, timeout=15) as response:
-        result = json.loads(response.read().decode("utf-8"))
-
-    if not result.get("ok"):
-        raise RuntimeError("Telegram gagal mengirim pesan")
+        return json.loads(response.read().decode("utf-8"))
 
 
 def parse_games(text):
@@ -70,9 +67,7 @@ def analyze(results):
 
     total = b_weight + k_weight
     b_percent = b_weight / total
-    k_percent = k_weight / total
 
-    # Analisis perpindahan hasil sebelumnya
     last_result = results[-1]
     next_b = 0
     next_k = 0
@@ -88,10 +83,7 @@ def analyze(results):
 
     if transition_total >= 2:
         transition_b = next_b / transition_total
-        transition_k = next_k / transition_total
-
         b_percent = (b_percent * 0.7) + (transition_b * 0.3)
-        k_percent = 1 - b_percent
 
     b_display = round(b_percent * 100)
     k_display = 100 - b_display
@@ -108,7 +100,7 @@ def analyze(results):
         f"🎯 Kecenderungan berikutnya: {prediction}\n"
         f"📚 Data dianalisis: {len(results)} history\n"
         f"🔎 Hasil terakhir: {last_result}\n\n"
-        "⚠️ Ini estimasi statistik, bukan kepastian hasil."
+        "⚠️ Estimasi statistik, bukan jaminan hasil."
     )
 
 
@@ -138,7 +130,6 @@ def save_and_analyze(chat_id, games):
 
             added += cursor.rowcount
 
-        # Simpan hanya 20 GAME terbaru untuk setiap chat
         conn.execute("""
             DELETE FROM game_history
             WHERE chat_id = %s
@@ -170,7 +161,7 @@ class handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/plain")
         self.end_headers()
-        self.wfile.write(b"Telegram bot webhook is active")
+        self.wfile.write(b"Telegram bot is active")
 
     def do_POST(self):
         secret = os.environ.get("WEBHOOK_SECRET", "")
@@ -198,13 +189,9 @@ class handler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             update = json.loads(body.decode("utf-8"))
 
-            message = (
-                update.get("message")
-                or update.get("edited_message")
-                or {}
-            )
-
+            message = update.get("message") or {}
             chat = message.get("chat") or {}
+
             chat_id = chat.get("id")
             text = message.get("text", "")
 
@@ -216,20 +203,18 @@ class handler(BaseHTTPRequestHandler):
                         chat_id, games
                     )
 
-                    if added > 0:
+                    if added:
                         reply = (
-                            f"✅ History baru diterima: {added}\n"
-                            f"📚 History tersimpan: {len(results)}\n\n"
+                            f"✅ History baru diterima: {added}\n\n"
                             + analyze(results)
                         )
                     else:
                         reply = (
-                            "ℹ️ History tersebut sudah pernah "
-                            "dimasukkan.\n\n"
+                            "ℹ️ History sudah pernah diterima.\n\n"
                             + analyze(results)
                         )
 
-                    telegram_send(chat_id, reply)
+                    send_telegram(chat_id, reply)
 
             self.send_response(200)
             self.end_headers()
