@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import math
+import random
 import urllib.request
 from collections import Counter
 from http.server import BaseHTTPRequestHandler
@@ -12,43 +14,16 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 MAX_GAMES = 20
 
 GAME_PATTERN = re.compile(
-    r"GAME\s*(\d+)\s*:\s*([BK])\s+(?:2-0|2-1|0-2|1-2)",
+    r"GAME\s*(\d+)\s*:\s*([BK])\s+\d+\s*-\s*\d+",
     re.IGNORECASE
 )
 
 
-def send_telegram(chat_id, message):
-    if not BOT_TOKEN:
-        return
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
-    payload = {
-        "chat_id": chat_id,
-        "text": message
-    }
-
-    data = json.dumps(payload).encode("utf-8")
-
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-
-    try:
-        urllib.request.urlopen(request, timeout=15)
-    except Exception as error:
-        print("Telegram error:", error)
-
+# ==========================================
+# 1. BACA HISTORY
+# ==========================================
 
 def parse_history(message):
-    """
-    Ambil hasil B/K berdasarkan nomor GAME.
-    Odds dan teks tambahan diabaikan.
-    """
-
     games = {}
 
     for match in GAME_PATTERN.finditer(message):
@@ -61,54 +36,45 @@ def parse_history(message):
     return ordered[-MAX_GAMES:]
 
 
-def basic_probability(sequence):
-    """
-    Bayesian smoothing agar sampel kecil
-    tidak menghasilkan persentase ekstrem.
-    """
+# ==========================================
+# 2. PROBABILITAS DASAR
+# ==========================================
 
+def base_probability(sequence):
     if not sequence:
         return 0.5
 
     b = sequence.count("B")
     k = sequence.count("K")
 
-    return (b + 1) / (b + k + 2)
+    return (b + 1) / (len(sequence) + 2)
 
 
 def weighted_probability(sequence):
-    """
-    Hasil terbaru mendapatkan bobot lebih besar.
-    """
-
     if not sequence:
         return 0.5
 
     b_weight = 0
-    k_weight = 0
+    total_weight = 0
 
-    for index, result in enumerate(sequence, start=1):
+    for i, result in enumerate(sequence, start=1):
+        total_weight += i
+
         if result == "B":
-            b_weight += index
-        else:
-            k_weight += index
+            b_weight += i
 
-    total = b_weight + k_weight
-
-    return (b_weight + 2) / (total + 4)
+    return (b_weight + 2) / (total_weight + 4)
 
 
 def recent_probability(sequence, window):
-    recent = sequence[-window:]
-    return basic_probability(recent)
+    return base_probability(sequence[-window:])
 
+
+# ==========================================
+# 3. MARKOV ORDE 1-10
+# ==========================================
 
 def markov_probability(sequence, order, base):
-    """
-    Markov orde 1, 2, atau 3.
-    Menggunakan konteks hasil terakhir.
-    """
-
     if len(sequence) <= order:
         return base, 0
 
@@ -126,84 +92,116 @@ def markov_probability(sequence, order, base):
             else:
                 k_count += 1
 
-    total = b_count + k_count
+    support = b_count + k_count
 
-    # Bayesian smoothing dengan prior dari frekuensi umum.
+    # Orde tinggi tidak dipercaya jika sampel terlalu sedikit.
+    if support == 0:
+        return base, 0
+
+    # Semakin tinggi orde, semakin kuat penyusutan ke frekuensi dasar.
+    prior_strength = 4 + (order * 1.5)
+
     probability = (
-        b_count + (base * 4)
-    ) / (total + 4)
+        b_count + base * prior_strength
+    ) / (
+        support + prior_strength
+    )
 
-    return probability, total
+    return probability, support
 
 
-def ngram_probability(sequence, base):
-    """
-    Mencari pola terakhir sepanjang 2 sampai 5 hasil.
-    Menggabungkan pola yang ditemukan.
-    """
+# ==========================================
+# 4. DETEKSI POLA SIKLUS
+# ==========================================
 
-    probabilities = []
-    supports = []
+def cycle_probability(sequence, base):
+    results = []
 
-    for order in range(2, 6):
+    for period in range(2, 11):
+        if len(sequence) <= period:
+            continue
+
+        context = tuple(sequence[-period:])
+
+        b_count = 0
+        k_count = 0
+
+        for i in range(period, len(sequence)):
+            if tuple(sequence[i-period:i]) == context:
+                if sequence[i] == "B":
+                    b_count += 1
+                else:
+                    k_count += 1
+
+        support = b_count + k_count
+
+        if support >= 2:
+            p = (b_count + base * 5) / (support + 5)
+            results.append((p, support))
+
+    if not results:
+        return base, 0
+
+    total_support = sum(s for p, s in results)
+
+    probability = sum(
+        p * s for p, s in results
+    ) / total_support
+
+    return probability, total_support
+
+
+# ==========================================
+# 5. SEMUA MODEL PREDIKSI
+# ==========================================
+
+def get_components(sequence):
+    base = base_probability(sequence)
+
+    components = {
+        "frequency": base,
+        "weighted": weighted_probability(sequence),
+        "last5": recent_probability(sequence, 5),
+        "last10": recent_probability(sequence, 10),
+    }
+
+    supports = {}
+
+    for order in range(1, 11):
         probability, support = markov_probability(
             sequence, order, base
         )
 
-        if support >= 1:
-            probabilities.append(probability)
-            supports.append(support)
+        name = f"markov{order}"
 
-    if not probabilities:
-        return base
+        components[name] = probability
+        supports[name] = support
 
-    # Pola dengan sampel lebih banyak diberi bobot lebih besar.
-    total_weight = sum(supports)
+    cycle, cycle_support = cycle_probability(sequence, base)
 
-    return sum(
-        p * weight
-        for p, weight in zip(probabilities, supports)
-    ) / total_weight
+    components["cycle"] = cycle
+    supports["cycle"] = cycle_support
+
+    return components, supports
 
 
-def get_components(sequence):
-    base = basic_probability(sequence)
+# ==========================================
+# 6. WALK-FORWARD BACKTESTING
+# ==========================================
 
-    markov1, support1 = markov_probability(sequence, 1, base)
-    markov2, support2 = markov_probability(sequence, 2, base)
-    markov3, support3 = markov_probability(sequence, 3, base)
-
-    return {
-        "overall": base,
-        "weighted": weighted_probability(sequence),
-        "last10": recent_probability(sequence, 10),
-        "last5": recent_probability(sequence, 5),
-        "markov1": markov1,
-        "markov2": markov2,
-        "markov3": markov3,
-        "ngram": ngram_probability(sequence, base)
-    }
-
-
-def backtest_weights(sequence):
-    """
-    Mengukur Brier Score setiap metode
-    menggunakan prediksi pada data sebelumnya.
-
-    Bobot disesuaikan berdasarkan hasil pengujian,
-    dengan prior agar sampel kecil tidak mendominasi.
-    """
-
+def calculate_model_weights(sequence):
     errors = {
         name: []
-        for name in get_components(sequence)
+        for name in get_components(sequence)[0]
     }
 
+    # Prediksi hanya memakai data yang tersedia sebelumnya.
     for i in range(8, len(sequence)):
         past = sequence[:i]
-        actual = 1 if sequence[i] == "B" else 0
 
-        predictions = get_components(past)
+        predictions, supports = get_components(past)
+
+        actual = 1 if sequence[i] == "B" else 0
 
         for name, probability in predictions.items():
             error = (probability - actual) ** 2
@@ -212,10 +210,12 @@ def backtest_weights(sequence):
     weights = {}
 
     for name, values in errors.items():
-        # Prior 8 sampel dengan Brier Score 0.25.
+        # Prior untuk mengurangi overfitting pada sampel kecil.
         average_error = (
-            sum(values) + (8 * 0.25)
-        ) / (len(values) + 8)
+            sum(values) + 8 * 0.25
+        ) / (
+            len(values) + 8
+        )
 
         weights[name] = 1 / (0.15 + average_error)
 
@@ -227,19 +227,195 @@ def backtest_weights(sequence):
     }
 
 
+# ==========================================
+# 7. RNG / ENTROPY ANALYZER
+# ==========================================
+
+def calculate_entropy(sequence):
+    if not sequence:
+        return 0
+
+    counts = Counter(sequence)
+    entropy = 0
+
+    for count in counts.values():
+        p = count / len(sequence)
+        entropy -= p * math.log2(p)
+
+    return entropy
+
+
+def calculate_runs(sequence):
+    if not sequence:
+        return 0
+
+    runs = 1
+
+    for i in range(1, len(sequence)):
+        if sequence[i] != sequence[i-1]:
+            runs += 1
+
+    return runs
+
+
+def maximum_streak(sequence):
+    if not sequence:
+        return 0
+
+    maximum = 1
+    current = 1
+
+    for i in range(1, len(sequence)):
+        if sequence[i] == sequence[i-1]:
+            current += 1
+        else:
+            current = 1
+
+        maximum = max(maximum, current)
+
+    return maximum
+
+
+def monte_carlo_rng(sequence, simulations=300):
+    """
+    Membandingkan jumlah pergantian dan streak
+    dengan urutan acak yang memiliki frekuensi B/K sama.
+
+    Ini bukan alat untuk mengetahui seed atau membobol RNG.
+    """
+
+    if len(sequence) < 5:
+        return None, None
+
+    observed_runs = calculate_runs(sequence)
+    observed_streak = maximum_streak(sequence)
+
+    rng = random.Random(42)
+
+    shuffled = list(sequence)
+    run_matches = 0
+    streak_matches = 0
+
+    for _ in range(simulations):
+        sample = shuffled[:]
+        rng.shuffle(sample)
+
+        if calculate_runs(sample) <= observed_runs:
+            run_matches += 1
+
+        if maximum_streak(sample) >= observed_streak:
+            streak_matches += 1
+
+    return (
+        run_matches / simulations,
+        streak_matches / simulations
+    )
+
+
+# ==========================================
+# 8. AUTOCORRELATION
+# ==========================================
+
+def autocorrelation(sequence, lag):
+    if len(sequence) <= lag + 2:
+        return 0
+
+    values = [1 if x == "B" else 0 for x in sequence]
+
+    left = values[:-lag]
+    right = values[lag:]
+
+    mean_left = sum(left) / len(left)
+    mean_right = sum(right) / len(right)
+
+    numerator = sum(
+        (a - mean_left) * (b - mean_right)
+        for a, b in zip(left, right)
+    )
+
+    denominator_left = sum(
+        (a - mean_left) ** 2 for a in left
+    )
+
+    denominator_right = sum(
+        (b - mean_right) ** 2 for b in right
+    )
+
+    denominator = math.sqrt(
+        denominator_left * denominator_right
+    )
+
+    if denominator == 0:
+        return 0
+
+    return numerator / denominator
+
+
+# ==========================================
+# 9. ANALISIS PERUBAHAN POLA
+# ==========================================
+
+def regime_analysis(sequence):
+    if len(sequence) < 10:
+        return "Data belum cukup"
+
+    previous = sequence[-10:-5]
+    recent = sequence[-5:]
+
+    previous_rate = previous.count("B") / len(previous)
+    recent_rate = recent.count("B") / len(recent)
+
+    difference = abs(recent_rate - previous_rate)
+
+    if difference >= 0.6:
+        return "Perubahan pola cukup besar"
+
+    if difference >= 0.3:
+        return "Ada perubahan pola"
+
+    return "Pola relatif stabil"
+
+
+# ==========================================
+# 10. ANALISIS STREAK
+# ==========================================
+
+def get_streak(sequence):
+    if not sequence:
+        return "-", 0
+
+    last = sequence[-1]
+    count = 0
+
+    for result in reversed(sequence):
+        if result == last:
+            count += 1
+        else:
+            break
+
+    return last, count
+
+
+# ==========================================
+# 11. MESIN ENSEMBLE UTAMA
+# ==========================================
+
 def analyze(games):
     sequence = [result for game_id, result in games]
 
-    components = get_components(sequence)
-    weights = backtest_weights(sequence)
+    components, supports = get_components(sequence)
+    weights = calculate_model_weights(sequence)
 
-    # Gabungkan seluruh metode menjadi satu estimasi.
+    # Gabungkan seluruh model.
     final_probability = sum(
         components[name] * weights[name]
         for name in components
     )
 
-    # Satu prediksi akhir.
+    final_probability = max(
+        0.01, min(0.99, final_probability)
+    )
+
     prediction = (
         "BESAR (B)"
         if final_probability >= 0.5
@@ -249,77 +425,101 @@ def analyze(games):
     b_count = sequence.count("B")
     k_count = sequence.count("K")
 
-    last_result = sequence[-1]
-    streak = 0
+    last_result, streak = get_streak(sequence)
 
-    for result in reversed(sequence):
-        if result == last_result:
-            streak += 1
-        else:
-            break
+    entropy = calculate_entropy(sequence)
+    rng_runs, rng_streak = monte_carlo_rng(sequence)
 
-    last10 = sequence[-10:]
-
-    # Kualitas sinyal berdasarkan jarak estimasi dari 50%.
-    confidence_gap = abs(final_probability - 0.5) * 200
-
-    if confidence_gap >= 25:
-        signal = "KUAT"
-    elif confidence_gap >= 12:
-        signal = "SEDANG"
-    else:
-        signal = "LEMAH"
+    autocorr = autocorrelation(sequence, 1)
+    regime = regime_analysis(sequence)
 
     b_percent = round(final_probability * 100)
     k_percent = 100 - b_percent
 
-    # Tampilkan metode dan persentasenya.
-    def percent(value):
+    gap = abs(final_probability - 0.5) * 200
+
+    if gap >= 25:
+        signal = "KUAT"
+    elif gap >= 12:
+        signal = "SEDANG"
+    else:
+        signal = "LEMAH"
+
+    def pct(value):
         return f"{value * 100:.1f}%"
 
+    # Cari metode dengan bobot terbesar.
+    best_model = max(weights, key=weights.get)
+
+    # Dukungan Markov orde 1-10.
+    markov_support = "\n".join(
+        f"Orde {order}: {supports.get(f'markov{order}', 0)} kecocokan"
+        for order in range(1, 11)
+    )
+
     report = (
-        "🤖 ANALISIS DADUGO\n"
+        "🤖 DADUGO AI V4\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         f"🎯 PREDIKSI BERIKUTNYA: {prediction}\n\n"
         f"🔵 BESAR (B): {b_percent}%\n"
         f"🔴 KECIL (K): {k_percent}%\n\n"
+
         "📊 ANALISIS HISTORY\n"
         f"Total GAME: {len(games)}\n"
         f"BESAR: {b_count} kali\n"
         f"KECIL: {k_count} kali\n\n"
+
         "🧠 ANALISIS POLA\n"
-        f"Frekuensi B/K: {percent(components['overall'])} / "
-        f"{percent(1-components['overall'])}\n"
-        f"Bobot terbaru: {percent(components['weighted'])} / "
-        f"{percent(1-components['weighted'])}\n"
-        f"10 terakhir: {percent(components['last10'])} / "
-        f"{percent(1-components['last10'])}\n"
-        f"5 terakhir: {percent(components['last5'])} / "
-        f"{percent(1-components['last5'])}\n\n"
-        "🔬 MARKOV CHAIN\n"
-        f"Markov orde 1: {percent(components['markov1'])} / "
-        f"{percent(1-components['markov1'])}\n"
-        f"Markov orde 2: {percent(components['markov2'])} / "
-        f"{percent(1-components['markov2'])}\n"
-        f"Markov orde 3: {percent(components['markov3'])} / "
-        f"{percent(1-components['markov3'])}\n"
-        f"N-gram: {percent(components['ngram'])} / "
-        f"{percent(1-components['ngram'])}\n\n"
-        "⚙️ BACKTESTING\n"
-        f"Bobot adaptif: {percent(weights['markov1'])} Markov 1, "
-        f"{percent(weights['markov2'])} Markov 2, "
-        f"{percent(weights['markov3'])} Markov 3\n"
+        f"Frekuensi: {pct(components['frequency'])} / "
+        f"{pct(1-components['frequency'])}\n"
+        f"Bobot terbaru: {pct(components['weighted'])} / "
+        f"{pct(1-components['weighted'])}\n"
+        f"5 terakhir: {pct(components['last5'])} / "
+        f"{pct(1-components['last5'])}\n"
+        f"10 terakhir: {pct(components['last10'])} / "
+        f"{pct(1-components['last10'])}\n"
+        f"Pola siklus: {pct(components['cycle'])} / "
+        f"{pct(1-components['cycle'])}\n\n"
+
+        "🔬 MARKOV CHAIN ORDE 1-10\n"
+        f"{markov_support}\n\n"
+
+        "🎲 RNG & RANDOMNESS ANALYZER\n"
+        f"Entropy: {entropy:.3f} bit\n"
+        f"Jumlah pergantian: {calculate_runs(sequence)}\n"
+        f"Streak maksimum: {maximum_streak(sequence)}\n"
+        f"Autocorrelation lag 1: {autocorr:.3f}\n"
+        f"Analisis perubahan: {regime}\n"
+    )
+
+    if rng_runs is not None:
+        report += (
+            f"Monte Carlo run comparison: {rng_runs:.2f}\n"
+            f"Monte Carlo streak comparison: {rng_streak:.2f}\n"
+        )
+
+    report += (
+        "\n⚙️ ADAPTIVE ENSEMBLE\n"
+        f"Metode berbobot tertinggi: {best_model}\n"
+        f"Bobot metode: {pct(weights[best_model])}\n"
         f"Kualitas sinyal: {signal}\n\n"
+
         f"🔥 Streak terakhir: {last_result} x{streak}\n"
         "Urutan 10 terakhir:\n"
-        f"{' - '.join(last10)}\n\n"
+        f"{' - '.join(sequence[-10:])}\n\n"
+
         "━━━━━━━━━━━━━━━━━━\n"
-        "⚠️ Estimasi statistik dari history, bukan jaminan "
-        "hasil berikutnya. Hasil acak bisa tidak mengikuti pola."
+        "⚠️ Semua angka merupakan estimasi statistik dari "
+        "history terbatas, bukan peluang kemenangan terjamin. "
+        "Analisis RNG tidak dapat memastikan hasil acak berikutnya."
     )
 
     return report
 
+
+# ==========================================
+# 12. PROSES PESAN
+# ==========================================
 
 def process_message(message):
     games = parse_history(message)
@@ -327,21 +527,49 @@ def process_message(message):
     if not games:
         return (
             "❌ History tidak terbaca.\n\n"
-            "Gunakan format:\n"
+            "Contoh format:\n"
             "GAME 573 : B 2-0 31.14\n"
             "GAME 574 : K 2-1 7.20"
         )
 
     if len(games) < 5:
         return (
-            f"⚠️ Baru {len(games)} GAME berhasil dibaca.\n"
-            "Kirim minimal 5 GAME agar analisis bisa berjalan."
+            f"⚠️ Hanya {len(games)} GAME terbaca.\n"
+            "Kirim minimal 5 GAME untuk analisis."
         )
 
     return (
         f"✅ {len(games)} GAME berhasil dibaca.\n\n"
         + analyze(games)
     )
+
+
+# ==========================================
+# 13. TELEGRAM WEBHOOK
+# ==========================================
+
+def send_telegram(chat_id, message):
+    if not BOT_TOKEN:
+        return
+
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+
+    payload = {
+        "chat_id": chat_id,
+        "text": message
+    }
+
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+
+    try:
+        urllib.request.urlopen(request, timeout=15)
+    except Exception as error:
+        print("Telegram error:", repr(error))
 
 
 class handler(BaseHTTPRequestHandler):
@@ -353,41 +581,47 @@ class handler(BaseHTTPRequestHandler):
 
         self.wfile.write(
             json.dumps({
-                "status": "Bot webhook aktif",
+                "status": "Dadugo AI V4 aktif",
                 "database": False
-            }).encode()
+            }).encode("utf-8")
         )
 
     def do_POST(self):
         try:
             if WEBHOOK_SECRET:
-                received_secret = self.headers.get(
+                received = self.headers.get(
                     "X-Telegram-Bot-Api-Secret-Token", ""
                 )
 
-                if received_secret != WEBHOOK_SECRET:
+                if received != WEBHOOK_SECRET:
                     self.send_response(403)
                     self.end_headers()
                     return
 
-            length = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(length)
+            length = int(
+                self.headers.get("Content-Length", 0)
+            )
 
+            body = self.rfile.read(length)
             update = json.loads(body.decode("utf-8"))
 
             message = update.get("message", {})
             chat = message.get("chat", {})
             chat_id = chat.get("id")
 
-            text = message.get("text") or message.get("caption") or ""
+            text = (
+                message.get("text")
+                or message.get("caption")
+                or ""
+            )
 
             if chat_id and text:
                 if text.strip().startswith("/start"):
                     reply = (
-                        "🤖 DADUGO AKTIF!\n\n"
-                        "Kirim history GAME B/K kamu.\n"
-                        "Saya akan membaca maksimal 20 GAME "
-                        "dan memberikan satu prediksi B atau K."
+                        "🤖 DADUGO AI V4 AKTIF!\n\n"
+                        "Kirim history GAME B/K.\n"
+                        "Maksimal 20 GAME akan dianalisis.\n"
+                        "Hasil akhir hanya satu pilihan B atau K."
                     )
                 else:
                     reply = process_message(text)
@@ -406,4 +640,3 @@ class handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(b'{"ok":true}')
-            
