@@ -5,142 +5,147 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler
 import psycopg
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-DATABASE_URL = os.environ["DATABASE_URL"]
-WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 
-def telegram_send(chat_id, message):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+def send_telegram(chat_id, message):
+    token = os.environ["BOT_TOKEN"]
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+
     data = json.dumps({
         "chat_id": chat_id,
         "text": message
-    }).encode()
-    req = urllib.request.Request(
-        url, data=data,
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        url,
+        data=data,
         headers={"Content-Type": "application/json"}
     )
-    urllib.request.urlopen(req, timeout=10).read()
 
-def init_db(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS game_history (
-            chat_id BIGINT NOT NULL,
-            game_id BIGINT NOT NULL,
-            result TEXT NOT NULL,
-            score TEXT NOT NULL,
-            PRIMARY KEY (chat_id, game_id)
-        )
-    """)
+    urllib.request.urlopen(request, timeout=10)
 
-def parse_games(message):
-    pattern = re.compile(
-        r"GAME\s*(\d+)\s*:\s*([BK])\s+([0-2]-[0-2])(?:\s+[\d.]+)?",
-        re.IGNORECASE
-    )
+
+def parse_games(text):
+    pattern = r"GAME\s*(\d+)\s*:\s*([BK])\s+([0-2]-[0-2])"
+    matches = re.findall(pattern, text, re.IGNORECASE)
+
     return [
-        (int(m.group(1)), m.group(2).upper(), m.group(3))
-        for m in pattern.finditer(message)
+        (int(game_id), result.upper(), score)
+        for game_id, result, score in matches
     ]
 
-def make_prediction(results):
+
+def predict(results):
     if not results:
-        return "Belum ada history yang cukup untuk dianalisis."
+        return "Belum ada data untuk dianalisis."
 
-    # Bobot lebih besar untuk hasil yang lebih baru
-    b_score = 0.0
-    k_score = 0.0
-    for i, result in enumerate(results):
-        weight = i + 1
+    b = 0
+    k = 0
+
+    for index, result in enumerate(results):
+        weight = index + 1
         if result == "B":
-            b_score += weight
+            b += weight
         else:
-            k_score += weight
+            k += weight
 
-    total = b_score + k_score
-    b_pct = round(b_score / total * 100)
-    k_pct = 100 - b_pct
+    total = b + k
+    b_percent = round(b / total * 100)
+    k_percent = 100 - b_percent
 
-    # Pola perpindahan dari hasil terakhir
-    last = results[-1]
-    transitions = [0, 0]  # B, K
-    for a, nxt in zip(results, results[1:]):
-        if a == last:
-            transitions[0 if nxt == "B" else 1] += 1
-
-    if sum(transitions):
-        trans_total = sum(transitions)
-        trans_b = transitions[0] / trans_total
-        trans_k = transitions[1] / trans_total
-        b_pct = round(0.7 * b_pct + 0.3 * trans_b * 100)
-        k_pct = 100 - b_pct
-
-    prediction = "BESAR (B)" if b_pct >= k_pct else "KECIL (K)"
-    confidence = max(b_pct, k_pct)
+    prediction = "BESAR (B)" if b_percent >= k_percent else "KECIL (K)"
 
     return (
-        f"🤖 ANALISIS AI POLA\n"
-        f"📊 Data dianalisis: {len(results)} hasil terakhir\n\n"
-        f"🔵 Besar (B): {b_pct}%\n"
-        f"🟠 Kecil (K): {k_pct}%\n\n"
-        f"🎯 Estimasi berikutnya: {prediction}\n"
-        f"📈 Skor kecenderungan: {confidence}%\n\n"
-        f"⚠️ Ini estimasi statistik, bukan jaminan. "
-        f"Hasil acak tidak bisa dipastikan."
+        "🤖 ANALISIS POLA\n\n"
+        f"🔵 Besar: {b_percent}%\n"
+        f"🟠 Kecil: {k_percent}%\n\n"
+        f"🎯 Prediksi: {prediction}\n"
+        f"📊 Data: {len(results)} hasil terakhir\n\n"
+        "⚠️ Prediksi statistik, bukan jaminan hasil."
     )
 
-class handler(BaseHTTPRequestHandler):
-    def do_POST(self):
-        if self.headers.get("X-Telegram-Bot-Api-Secret-Token") != WEBHOOK_SECRET:
-            self.send_response(403)
-            self.end_headers()
-            return
 
-        length = int(self.headers.get("Content-Length", 0))
-        update = json.loads(self.rfile.read(length) or b"{}")
-        msg = update.get("message") or update.get("edited_message") or {}
-        chat_id = (msg.get("chat") or {}).get("id")
-        text = msg.get("text", "")
-
-        if chat_id and text:
-            games = parse_games(text)
-            if games:
-                with psycopg.connect(DATABASE_URL) as conn:
-                    init_db(conn)
-                    added = 0
-                    for game_id, result, score in games:
-                        cur = conn.execute("""
-                            INSERT INTO game_history
-                            (chat_id, game_id, result, score)
-                            VALUES (%s, %s, %s, %s)
-                            ON CONFLICT DO NOTHING
-                        """, (chat_id, game_id, result, score))
-                        added += cur.rowcount
-
-                    rows = conn.execute("""
-                        SELECT result FROM game_history
-                        WHERE chat_id = %s
-                        ORDER BY game_id DESC
-                        LIMIT 20
-                    """, (chat_id,)).fetchall()
-
-                    results = [r[0] for r in reversed(rows)]
-
-                if added:
-                    reply = (
-                        f"✅ History masuk: {added} data baru\n"
-                        f"📚 Tersimpan: {len(results)} hasil terakhir\n\n"
-                        + make_prediction(results)
-                    )
-                else:
-                    reply = "ℹ️ History ini sudah pernah masuk. Tidak ditambahkan ulang."
-
-                telegram_send(chat_id, reply)
-
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"OK")
+class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Bot webhook aktif.")
+        self.wfile.write(b"BOT AKTIF")
+
+    def do_POST(self):
+        secret = os.environ.get("WEBHOOK_SECRET", "")
+
+        if self.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token"
+        ) != secret:
+            self.send_response(403)
+            self.end_headers()
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            update = json.loads(self.rfile.read(length) or b"{}")
+
+            message = update.get("message") or {}
+            chat_id = (message.get("chat") or {}).get("id")
+            text = message.get("text", "")
+
+            if chat_id and text:
+                games = parse_games(text)
+
+                if games:
+                    database_url = os.environ["DATABASE_URL"]
+
+                    with psycopg.connect(database_url) as conn:
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS game_history (
+                                chat_id BIGINT NOT NULL,
+                                game_id BIGINT NOT NULL,
+                                result TEXT NOT NULL,
+                                score TEXT NOT NULL,
+                                PRIMARY KEY (chat_id, game_id)
+                            )
+                        """)
+
+                        added = 0
+
+                        for game_id, result, score in games:
+                            cursor = conn.execute("""
+                                INSERT INTO game_history
+                                (chat_id, game_id, result, score)
+                                VALUES (%s, %s, %s, %s)
+                                ON CONFLICT DO NOTHING
+                            """, (chat_id, game_id, result, score))
+
+                            added += cursor.rowcount
+
+                        rows = conn.execute("""
+                            SELECT result
+                            FROM game_history
+                            WHERE chat_id = %s
+                            ORDER BY game_id DESC
+                            LIMIT 20
+                        """, (chat_id,)).fetchall()
+
+                        results = [row[0] for row in reversed(rows)]
+
+                    if added:
+                        reply = (
+                            f"✅ {added} history baru diterima\n\n"
+                            + predict(results)
+                        )
+                    else:
+                        reply = "History tersebut sudah pernah diterima."
+
+                    send_telegram(chat_id, reply)
+
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        except Exception:
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"ERROR")
+
+
+handler = Handler
