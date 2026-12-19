@@ -2,93 +2,99 @@ import os
 import re
 import json
 import urllib.request
+import urllib.error
 from http.server import BaseHTTPRequestHandler
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-REDIS_URL = os.environ["UPSTASH_REDIS_REST_URL"].rstrip("/")
-REDIS_TOKEN = os.environ["UPSTASH_REDIS_REST_TOKEN"]
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
+def send_telegram(method, data):
+    token = os.environ["BOT_TOKEN"]
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(data).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
 
 def redis(commands):
-    req = urllib.request.Request(
-        REDIS_URL + "/pipeline",
-        data=json.dumps(commands).encode(),
+    url = os.environ["UPSTASH_REDIS_REST_URL"].rstrip("/")
+    token = os.environ["UPSTASH_REDIS_REST_TOKEN"]
+
+    request = urllib.request.Request(
+        url + "/pipeline",
+        data=json.dumps(commands).encode("utf-8"),
         headers={
-            "Authorization": "Bearer " + REDIS_TOKEN,
+            "Authorization": "Bearer " + token,
             "Content-Type": "application/json"
         },
         method="POST"
     )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        result = json.loads(r.read().decode())
-    for item in result:
-        if "error" in item:
+
+    with urllib.request.urlopen(request, timeout=20) as response:
+        results = json.loads(response.read().decode("utf-8"))
+
+    for item in results:
+        if item.get("error"):
             raise Exception(item["error"])
-    return [x.get("result") for x in result]
 
-def telegram(method, data):
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
-        data=json.dumps(data).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST"
-    )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode())
+    return [item.get("result") for item in results]
 
-def predict(history):
+def analyze(history):
     if not history:
-        return "Belum cukup data."
+        return "Belum ada history untuk dianalisis."
 
-    # Hasil terbaru diberi bobot lebih besar
-    weights = {"B": 0.0, "K": 0.0}
-    for i, item in enumerate(history):
-        weights[item["result"]] += i + 1
+    weights = {"B": 0, "K": 0}
+
+    for index, item in enumerate(history):
+        weights[item["result"]] += index + 1
+
+    transitions = {
+        "B": {"B": 0, "K": 0},
+        "K": {"B": 0, "K": 0}
+    }
+
+    for previous, current in zip(history, history[1:]):
+        transitions[previous["result"]][current["result"]] += 1
 
     total = weights["B"] + weights["K"]
-    b = weights["B"] / total * 100
-    k = weights["K"] / total * 100
-
-    # Analisis perpindahan hasil
-    trans = {"B": {"B": 0, "K": 0},
-             "K": {"B": 0, "K": 0}}
-
-    for a, nxt in zip(history, history[1:]):
-        trans[a["result"]][nxt["result"]] += 1
+    big = weights["B"] / total * 100
+    small = weights["K"] / total * 100
 
     last = history[-1]["result"]
-    row = trans[last]
+    row = transitions[last]
     count = row["B"] + row["K"]
 
     if count:
-        next_b = row["B"] / count * 100
-        next_k = row["K"] / count * 100
-        b = b * 0.65 + next_b * 0.35
-        k = k * 0.65 + next_k * 0.35
+        next_big = row["B"] / count * 100
+        next_small = row["K"] / count * 100
+        big = big * 0.65 + next_big * 0.35
+        small = small * 0.65 + next_small * 0.35
 
-    total = b + k
-    b = round(b / total * 100)
-    k = 100 - b
+    total = big + small
+    big = round(big / total * 100)
+    small = 100 - big
 
-    choice = "BESAR (B)" if b >= k else "KECIL (K)"
+    prediction = "BESAR (B)" if big >= small else "KECIL (K)"
 
     return (
-        f"🎯 PREDIKSI GAME BERIKUTNYA\n\n"
-        f"🔵 BESAR (B): {b}%\n"
-        f"🔴 KECIL (K): {k}%\n\n"
-        f"📊 Data dianalisis: {len(history)} GAME\n"
+        "🎯 PREDIKSI GAME BERIKUTNYA\n\n"
+        f"🔵 BESAR (B): {big}%\n"
+        f"🔴 KECIL (K): {small}%\n\n"
+        f"📚 History dianalisis: {len(history)} GAME\n"
         f"📌 Hasil terakhir: {last}\n"
-        f"🤖 Estimasi pola: {choice}\n\n"
-        f"⚠️ Ini estimasi statistik, bukan jaminan hasil."
+        f"🤖 Estimasi pola: {prediction}\n\n"
+        "⚠️ Prediksi statistik, bukan jaminan hasil."
     )
 
-def process(text, chat_id):
+def process_history(message, chat_id):
     pattern = re.compile(
         r"GAME\s*(\d+)\s*:\s*([BK])\s+(2-0|2-1|0-2|1-2)",
-        re.I
+        re.IGNORECASE
     )
 
-    matches = pattern.findall(text)
+    matches = pattern.findall(message)
+
     if not matches:
         return None
 
@@ -98,88 +104,138 @@ def process(text, chat_id):
     for game_id, result, score in matches:
         result = result.upper()
 
-        if (result == "B" and score not in ("2-0", "2-1")):
-            continue
-        if (result == "K" and score not in ("0-2", "1-2")):
+        if result == "B" and score not in ("2-0", "2-1"):
             continue
 
-        record = json.dumps({
-            "id": int(game_id),
-            "result": result,
-            "score": score
-        })
+        if result == "K" and score not in ("0-2", "1-2"):
+            continue
 
-        # Cegah GAME ID yang sama tercatat dua kali
         saved = redis([[
             "SET", f"seen:{chat_id}:{game_id}", "1", "NX"
         ]])[0]
 
         if saved == "OK":
+            record = json.dumps({
+                "id": int(game_id),
+                "result": result,
+                "score": score
+            })
+
             redis([
                 ["HSET", key, game_id, record],
                 ["ZADD", key + ":ids", int(game_id), game_id],
                 ["ZREMRANGEBYRANK", key + ":ids", 0, -21]
             ])
+
             added += 1
 
-    ids = redis([["ZREVRANGE", key + ":ids", 0, 19]])[0] or []
-    if not ids:
-        return "Belum ada history yang tersimpan."
+    ids = redis([[
+        "ZREVRANGE", key + ":ids", 0, 19
+    ]])[0] or []
 
-    commands = [["HGET", key, game_id] for game_id in ids]
-    records = redis(commands)
+    if not ids:
+        return "Belum ada history GAME yang tersimpan."
+
+    records = redis([
+        ["HGET", key, game_id] for game_id in ids
+    ])
+
     history = [
-        json.loads(x) for x in reversed(records) if x
+        json.loads(record)
+        for record in reversed(records)
+        if record
     ]
 
     if added == 0:
-        return "ℹ️ History tersebut sudah pernah tercatat."
+        return (
+            "ℹ️ Semua GAME tersebut sudah pernah disimpan.\n\n"
+            + analyze(history)
+        )
 
     return (
-        f"✅ {added} hasil baru tersimpan.\n"
+        f"✅ {added} hasil baru disimpan.\n"
         f"📚 Total history: {len(history)} / 20\n\n"
-        + predict(history)
+        + analyze(history)
     )
 
 class handler(BaseHTTPRequestHandler):
-    def send_json(self, status, data):
-        body = json.dumps(data).encode()
+
+    def respond(self, status, data):
+        body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
-        self.send_json(200, {"status": "Bot webhook aktif"})
+        self.respond(200, {
+            "status": "Bot webhook aktif",
+            "message": "Menunggu pesan Telegram"
+        })
 
     def do_POST(self):
         try:
-            if WEBHOOK_SECRET:
-                secret = self.headers.get(
-                    "X-Telegram-Bot-Api-Secret-Token", ""
-                )
-                if secret != WEBHOOK_SECRET:
-                    return self.send_json(403, {"error": "Forbidden"})
+            secret = os.environ.get("WEBHOOK_SECRET", "")
+            received_secret = self.headers.get(
+                "X-Telegram-Bot-Api-Secret-Token", ""
+            )
+
+            if secret and secret != received_secret:
+                self.respond(403, {"error": "Secret tidak cocok"})
+                return
 
             length = int(self.headers.get("Content-Length", 0))
             update = json.loads(self.rfile.read(length) or b"{}")
 
-            message = update.get("message") or update.get("channel_post")
-            if message:
-                text = message.get("text", "")
-                chat_id = message["chat"]["id"]
+            message = (
+                update.get("message")
+                or update.get("edited_message")
+                or update.get("channel_post")
+            )
 
-                if text:
-                    reply = process(text, chat_id)
-                    if reply:
-                        telegram("sendMessage", {
-                            "chat_id": chat_id,
-                            "text": reply
-                        })
+            if not message:
+                self.respond(200, {"ok": True})
+                return
 
-            self.send_json(200, {"ok": True})
+            chat_id = message["chat"]["id"]
+            text = message.get("text", "")
 
-        except Exception as e:
-            print("ERROR:", str(e))
-            self.send_json(200, {"ok": False, "error": str(e)})
-            
+            if not text:
+                reply = "Kirim history dalam bentuk teks, bukan foto."
+            elif text.startswith("/start"):
+                reply = (
+                    "🤖 BOT DADUGO AKTIF!\n\n"
+                    "Kirim atau teruskan history GAME ke sini.\n"
+                    "Contoh:\n"
+                    "GAME 487 : B 2-0 3.00"
+                )
+            else:
+                try:
+                    reply = process_history(text, chat_id)
+
+                    if reply is None:
+                        reply = (
+                            "❌ Format tidak dikenali.\n\n"
+                            "Contoh format:\n"
+                            "GAME 487 : B 2-0 3.00"
+                        )
+
+                except Exception as error:
+                    print("PROCESS ERROR:", repr(error))
+                    reply = (
+                        "⚠️ Pesan diterima, tetapi ada masalah "
+                        "saat menyimpan atau menganalisis history. "
+                        "Periksa Environment Variables Redis di Vercel."
+                    )
+
+            send_telegram("sendMessage", {
+                "chat_id": chat_id,
+                "text": reply
+            })
+
+            self.respond(200, {"ok": True})
+
+        except Exception as error:
+            print("WEBHOOK ERROR:", repr(error))
+            self.respond(200, {"ok": False, "error": str(error)})
