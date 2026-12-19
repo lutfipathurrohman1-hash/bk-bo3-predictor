@@ -8,61 +8,83 @@ import urllib.request
 from collections import Counter
 from http.server import BaseHTTPRequestHandler
 
+
+# =========================================================
+# DADUGO GG GAMING V1000 DEWA
+# Adaptive Pattern / Markov / RNG Diagnostics
+# No Redis - No Database - No History Storage
+# =========================================================
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
 MAX_GAMES = 20
 SIMULATIONS = 5000
 
-PATTERN = re.compile(
+GAME_PATTERN = re.compile(
     r"^\s*GAME\s*(\d+)\s*:\s*([BK])\s+(\d+)\s*-\s*(\d+)",
     re.I | re.M
 )
 
 
-# =====================================================
-# PARSER
-# =====================================================
+# =========================================================
+# 1. PARSER
+# =========================================================
 
 def parse_history(text):
     games = {}
 
-    for m in PATTERN.finditer(text or ""):
-        games[int(m.group(1))] = m.group(2).upper()
+    for match in GAME_PATTERN.finditer(text or ""):
+        game_id = int(match.group(1))
+        side = match.group(2).upper()
+        games[game_id] = side
 
     return sorted(games.items())[-MAX_GAMES:]
 
 
-# =====================================================
-# BASIC MODELS
-# =====================================================
+# =========================================================
+# 2. BASIC UTILITIES
+# =========================================================
 
-def clamp(p):
-    return max(0.02, min(0.98, p))
-
-
-def frequency(seq):
-    return (seq.count("B") + 1) / (len(seq) + 2)
+def clamp(p, low=0.02, high=0.98):
+    return max(low, min(high, p))
 
 
-def recency(seq):
+def brier(probability, actual):
+    return (probability - actual) ** 2
+
+
+def neutral_probability():
+    return 0.5
+
+
+def get_streak(seq):
     if not seq:
-        return 0.5
+        return "-", 0
 
-    weights = [0.8 + 1.8 * (i + 1) / len(seq) for i in range(len(seq))]
-    total = sum(weights)
+    side = seq[-1]
+    count = 0
 
-    return (
-        sum(w for x, w in zip(seq, weights) if x == "B") + 1
-    ) / (total + 2)
+    for value in reversed(seq):
+        if value != side:
+            break
+        count += 1
+
+    return side, count
 
 
-def transition(seq):
+# =========================================================
+# 3. SEQUENCE MODELS
+# These models do not use majority as their prior.
+# =========================================================
+
+def transition_model(seq):
     if len(seq) < 2:
-        return frequency(seq)
+        return 0.5, 0
 
     last = seq[-1]
-    b = k = 0
+    b = 0
+    k = 0
 
     for i in range(len(seq) - 1):
         if seq[i] == last:
@@ -71,108 +93,311 @@ def transition(seq):
             else:
                 k += 1
 
-    prior = frequency(seq)
-    return (b + prior * 3) / (b + k + 3)
-
-
-def markov(seq, order):
-    if len(seq) <= order:
-        return frequency(seq)
-
-    context = tuple(seq[-order:])
-    b = k = 0
-
-    for i in range(order, len(seq)):
-        if tuple(seq[i-order:i]) == context:
-            if seq[i] == "B":
-                b += 1
-            else:
-                k += 1
-
-    prior = frequency(seq)
     support = b + k
 
-    return (b + prior * (3 + order)) / (support + 3 + order)
+    # Neutral Bayesian prior
+    probability = (b + 2.0) / (support + 4.0)
+
+    return probability, support
 
 
-def repeat_pattern(seq):
-    candidates = []
+def markov_model(seq, order):
+    if len(seq) <= order:
+        return 0.5, 0
 
-    for size in range(2, min(6, len(seq) // 2) + 1):
-        current = tuple(seq[-size:])
-        previous = tuple(seq[-2*size:-size])
+    context = tuple(seq[-order:])
+    b = 0
+    k = 0
 
-        if current == previous:
-            candidates.append(size)
+    for i in range(order, len(seq)):
+        previous = tuple(seq[i-order:i])
 
-    if not candidates:
-        return frequency(seq)
-
-    size = min(candidates)
-    pattern = tuple(seq[-size:])
-    b = k = 0
-
-    for i in range(size, len(seq)):
-        if tuple(seq[i-size:i]) == pattern:
+        if previous == context:
             if seq[i] == "B":
                 b += 1
             else:
                 k += 1
 
-    prior = frequency(seq)
-    return (b + prior * 4) / (b + k + 4)
+    support = b + k
 
+    probability = (b + 2.0) / (support + 4.0)
+
+    return probability, support
+
+
+def streak_model(seq):
+    if len(seq) < 3:
+        return 0.5, 0
+
+    current_side, current_length = get_streak(seq)
+
+    b = 0
+    k = 0
+
+    # Search historical streaks matching current streak.
+    i = 0
+
+    while i < len(seq) - 1:
+        side = seq[i]
+        j = i + 1
+
+        while j < len(seq) and seq[j] == side:
+            j += 1
+
+        run_length = j - i
+
+        if (
+            side == current_side
+            and run_length == current_length
+            and j < len(seq)
+        ):
+            if seq[j] == "B":
+                b += 1
+            else:
+                k += 1
+
+        i = j
+
+    support = b + k
+    probability = (b + 2.0) / (support + 4.0)
+
+    return probability, support
+
+
+def alternation_model(seq):
+    if len(seq) < 3:
+        return 0.5, 0
+
+    last_pair = tuple(seq[-2:])
+    b = 0
+    k = 0
+
+    for i in range(2, len(seq)):
+        if tuple(seq[i-2:i]) == last_pair:
+            if seq[i] == "B":
+                b += 1
+            else:
+                k += 1
+
+    support = b + k
+    probability = (b + 2.0) / (support + 4.0)
+
+    return probability, support
+
+
+def cycle_model(seq):
+    if len(seq) < 6:
+        return 0.5, 0
+
+    candidates = []
+
+    for order in range(2, min(6, len(seq) - 1) + 1):
+        probability, support = markov_model(seq, order)
+
+        if support >= 1:
+            candidates.append((probability, support))
+
+    if not candidates:
+        return 0.5, 0
+
+    total = sum(support for _, support in candidates)
+
+    probability = sum(
+        p * support for p, support in candidates
+    ) / total
+
+    return probability, total
+
+
+# =========================================================
+# 4. MODEL COLLECTION
+# =========================================================
 
 def get_models(seq):
-    return {
-        "frequency": frequency(seq),
-        "recency": recency(seq),
-        "transition": transition(seq),
-        "markov1": markov(seq, 1),
-        "markov2": markov(seq, 2),
-        "markov3": markov(seq, 3),
-        "pattern": repeat_pattern(seq),
+    definitions = {
+        "transition": lambda: transition_model(seq),
+        "markov2": lambda: markov_model(seq, 2),
+        "markov3": lambda: markov_model(seq, 3),
+        "markov4": lambda: markov_model(seq, 4),
+        "streak": lambda: streak_model(seq),
+        "alternation": lambda: alternation_model(seq),
+        "cycle": lambda: cycle_model(seq),
     }
 
+    result = {}
 
-# =====================================================
-# WALK-FORWARD VALIDATION
-# =====================================================
+    for name, function in definitions.items():
+        probability, support = function()
 
-def validate_models(seq):
-    names = list(get_models(seq).keys())
+        result[name] = {
+            "p": clamp(probability),
+            "support": support
+        }
+
+    return result
+
+
+# =========================================================
+# 5. WALK-FORWARD TEST
+# =========================================================
+
+def walk_forward(seq):
+    names = [
+        "transition",
+        "markov2",
+        "markov3",
+        "markov4",
+        "streak",
+        "alternation",
+        "cycle"
+    ]
+
     errors = {name: [] for name in names}
+    majority_errors = []
+    random_errors = []
 
-    # Each prediction only sees earlier results.
-    for i in range(8, len(seq)):
-        training = seq[:i]
-        actual = 1 if seq[i] == "B" else 0
+    for index in range(6, len(seq)):
+        training = seq[:index]
+        actual = 1.0 if seq[index] == "B" else 0.0
 
         predictions = get_models(training)
 
-        for name, p in predictions.items():
-            errors[name].append((p - actual) ** 2)
+        for name in names:
+            p = predictions[name]["p"]
+            errors[name].append(brier(p, actual))
+
+        # Majority baseline is only a benchmark.
+        majority_p = (
+            training.count("B") + 1
+        ) / (
+            len(training) + 2
+        )
+
+        majority_errors.append(
+            brier(majority_p, actual)
+        )
+
+        # Neutral 50:50 benchmark.
+        random_errors.append(
+            brier(0.5, actual)
+        )
 
     scores = {}
 
     for name in names:
         values = errors[name]
 
-        # If there are too few tests, do not pretend
-        # that the model has proven predictive ability.
-        if len(values) < 5:
-            scores[name] = None
-        else:
-            scores[name] = sum(values) / len(values)
+        scores[name] = {
+            "loss": (
+                sum(values) / len(values)
+                if values else None
+            ),
+            "tests": len(values)
+        }
 
-    return scores
+    majority_loss = (
+        sum(majority_errors) / len(majority_errors)
+        if majority_errors else None
+    )
+
+    random_loss = (
+        sum(random_errors) / len(random_errors)
+        if random_errors else None
+    )
+
+    return scores, majority_loss, random_loss
 
 
-# =====================================================
-# RANDOMNESS DIAGNOSTICS
-# =====================================================
+# =========================================================
+# 6. ANTI-MAJORITY ENSEMBLE
+# =========================================================
 
-def runs_count(seq):
+def adaptive_engine(seq):
+    current = get_models(seq)
+
+    scores, majority_loss, random_loss = walk_forward(seq)
+
+    # Require a minimum number of historical tests.
+    # A model must beat BOTH benchmarks.
+    eligible = {}
+
+    if len(seq) >= 18:
+        for name, result in scores.items():
+            loss = result["loss"]
+            tests = result["tests"]
+
+            if loss is None or tests < 10:
+                continue
+
+            if majority_loss is None:
+                continue
+
+            if random_loss is None:
+                continue
+
+            benchmark = min(majority_loss, random_loss)
+
+            if loss < benchmark - 0.003:
+                eligible[name] = {
+                    "weight": benchmark - loss,
+                    "loss": loss
+                }
+
+    if not eligible:
+        # No demonstrated edge: do not force a majority prediction.
+        return {
+            "p": 0.5,
+            "signal": "NETRAL - belum ada keunggulan teruji",
+            "eligible": [],
+            "scores": scores,
+            "majority_loss": majority_loss,
+            "random_loss": random_loss,
+            "current": current
+        }
+
+    total_weight = sum(
+        item["weight"] for item in eligible.values()
+    )
+
+    ensemble = sum(
+        current[name]["p"] * item["weight"]
+        for name, item in eligible.items()
+    ) / total_weight
+
+    # Shrink predictions toward neutral because the sample is tiny.
+    test_count = len(seq) - 6
+    reliability = test_count / (test_count + 15.0)
+
+    # Only a small deviation is allowed.
+    p = 0.5 + (ensemble - 0.5) * reliability * 0.5
+
+    p = max(0.40, min(0.60, p))
+
+    difference = abs(p - 0.5)
+
+    if difference < 0.015:
+        signal = "Sangat lemah"
+    elif difference < 0.035:
+        signal = "Lemah"
+    else:
+        signal = "Ada indikasi model, belum terjamin"
+
+    return {
+        "p": p,
+        "signal": signal,
+        "eligible": list(eligible.keys()),
+        "scores": scores,
+        "majority_loss": majority_loss,
+        "random_loss": random_loss,
+        "current": current
+    }
+
+
+# =========================================================
+# 7. RNG STATISTICAL LAB
+# =========================================================
+
+def count_runs(seq):
     if not seq:
         return 0
 
@@ -182,73 +407,62 @@ def runs_count(seq):
     )
 
 
-def longest_streak(seq):
+def calculate_entropy(seq):
     if not seq:
-        return "-", 0
-
-    side = seq[-1]
-    count = 0
-
-    for x in reversed(seq):
-        if x != side:
-            break
-        count += 1
-
-    return side, count
-
-
-def entropy(seq):
-    if not seq:
-        return 0
+        return 0.0
 
     counts = Counter(seq)
     total = len(seq)
 
     return -sum(
-        (v / total) * math.log2(v / total)
-        for v in counts.values()
+        (value / total) * math.log2(value / total)
+        for value in counts.values()
     )
 
 
-def autocorr(seq):
+def autocorrelation(seq):
     n = len(seq)
 
     if n < 5:
-        return 0
+        return 0.0
 
     values = [1 if x == "B" else 0 for x in seq]
     mean = sum(values) / n
 
-    den = sum((x - mean) ** 2 for x in values)
+    denominator = sum(
+        (value - mean) ** 2 for value in values
+    )
 
-    if den == 0:
-        return 0
+    if denominator == 0:
+        return 0.0
 
-    num = sum(
+    numerator = sum(
         (values[i] - mean) * (values[i-1] - mean)
         for i in range(1, n)
     )
 
-    return num / den
+    return numerator / denominator
 
 
-def rng_test(seq):
+def monte_carlo_test(seq):
     n = len(seq)
     b = seq.count("B")
     k = seq.count("K")
-    observed = runs_count(seq)
 
     if n < 8 or b == 0 or k == 0:
         return None
 
+    observed = count_runs(seq)
     expected = 1 + (2 * b * k / n)
 
     seed = int(
-        hashlib.sha256("".join(seq).encode()).hexdigest()[:16],
+        hashlib.sha256(
+            "".join(seq).encode()
+        ).hexdigest()[:16],
         16
     )
-    rng = random.Random(seed)
 
+    rng = random.Random(seed)
     pool = ["B"] * b + ["K"] * k
     extreme = 0
 
@@ -256,7 +470,7 @@ def rng_test(seq):
         sample = pool[:]
         rng.shuffle(sample)
 
-        simulated = runs_count(sample)
+        simulated = count_runs(sample)
 
         if abs(simulated - expected) >= abs(observed - expected):
             extreme += 1
@@ -264,201 +478,161 @@ def rng_test(seq):
     return (extreme + 1) / (SIMULATIONS + 1)
 
 
-# =====================================================
-# ADAPTIVE ENSEMBLE
-# =====================================================
-
-def predict(seq):
-    models = get_models(seq)
-    scores = validate_models(seq)
-
-    valid = {
-        name: score
-        for name, score in scores.items()
-        if score is not None
-    }
-
-    if len(valid) >= 2:
-        # Lower Brier loss gets more weight.
-        weights = {
-            name: 1 / (0.12 + score)
-            for name, score in valid.items()
-        }
-
-        total = sum(weights.values())
-
-        ensemble = sum(
-            models[name] * weights[name]
-            for name in weights
-        ) / total
-
-        best_loss = min(valid.values())
-        baseline = 0.25
-
-        # Compare against a neutral 50:50 reference.
-        # Tiny samples cannot create strong confidence.
-        tests = len(next(iter(
-            [validate_models(seq).values()]
-        ))) if False else len(seq) - 8
-
-        if tests < 8:
-            shrink = 0.15
-        else:
-            shrink = 0.35
-
-        # Stronger shrinkage when historical skill is weak.
-        if best_loss >= baseline:
-            shrink = 0.10
-
-        probability = 0.5 + (ensemble - 0.5) * shrink
-
-    else:
-        # Insufficient validation: neutral estimate.
-        probability = 0.5
-        best_loss = None
-
-    probability = clamp(probability)
-
-    # A deterministic tie-break is used when evidence is neutral.
-    # It is not a claim that either side is more likely.
-    side = "B" if probability >= 0.5 else "K"
-
-    return {
-        "side": side,
-        "p": probability,
-        "models": models,
-        "scores": scores,
-        "best_loss": best_loss,
-    }
-
-
-# =====================================================
-# ANALYSIS REPORT
-# =====================================================
+# =========================================================
+# 8. REPORT
+# =========================================================
 
 def analyze(games):
     seq = [side for _, side in games]
 
     if len(seq) < 8:
-        return "⚠️ Minimal 8 GAME diperlukan untuk analisis."
+        return (
+            "⚠️ Minimal 8 GAME diperlukan.\n"
+            f"Data valid sekarang: {len(seq)}"
+        )
 
-    result = predict(seq)
-    p = result["p"]
+    result = adaptive_engine(seq)
 
-    b_count = seq.count("B")
-    k_count = seq.count("K")
+    p_b = result["p"]
+    p_k = 1.0 - p_b
 
-    side, streak = longest_streak(seq)
+    # Technical tie-break only; 50:50 means no edge.
+    prediction = "B" if p_b >= 0.5 else "K"
 
-    rng_p = rng_test(seq)
-    h = entropy(seq)
-    auto = autocorr(seq)
+    last_side, streak = get_streak(seq)
 
-    if abs(p - 0.5) < 0.015:
-        signal = "Netral / sangat lemah"
-    elif abs(p - 0.5) < 0.04:
-        signal = "Lemah"
-    elif abs(p - 0.5) < 0.08:
-        signal = "Sedang"
-    else:
-        signal = "Relatif kuat menurut model"
+    h = calculate_entropy(seq)
+    auto = autocorrelation(seq)
+    rng_p = monte_carlo_test(seq)
 
-    if rng_p is None:
-        rng_label = "Data belum cukup"
-    elif rng_p < 0.05:
-        rng_label = "Pola runs tidak biasa"
-    else:
-        rng_label = "Tidak ada penyimpangan runs yang kuat"
-
-    scores = result["scores"]
-    tested = {
-        name: value
-        for name, value in scores.items()
-        if value is not None
-    }
+    tested = [
+        (name, data["loss"])
+        for name, data in result["scores"].items()
+        if data["loss"] is not None
+    ]
 
     if tested:
-        best = min(tested, key=tested.get)
-        best_text = f"{best} ({tested[best]:.3f})"
+        best_name, best_loss = min(
+            tested, key=lambda item: item[1]
+        )
+        best_text = f"{best_name}: {best_loss:.3f}"
     else:
-        best_text = "Belum cukup sampel"
+        best_text = "Belum cukup pengujian"
+
+    majority_text = (
+        f"{result['majority_loss']:.3f}"
+        if result["majority_loss"] is not None
+        else "N/A"
+    )
+
+    random_text = (
+        f"{result['random_loss']:.3f}"
+        if result["random_loss"] is not None
+        else "N/A"
+    )
+
+    eligible_text = (
+        ", ".join(result["eligible"])
+        if result["eligible"]
+        else "Tidak ada model yang lolos"
+    )
+
+    rng_text = (
+        f"{rng_p:.3f}"
+        if rng_p is not None
+        else "Data kurang"
+    )
 
     lines = [
-        "🧠 DADUGO AI V100+++++",
-        "━━━━━━━━━━━━━━━━━━",
-        f"Data valid: {len(seq)}/20",
-        f"B: {b_count} | K: {k_count}",
+        "👑 DADUGO GG GAMING V1000 DEWA",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"GAME terbaca: {len(seq)}/20",
+        f"B: {seq.count('B')} | K: {seq.count('K')}",
         "",
-        "🎯 PREDIKSI MODEL",
-        f"➡️ {result['side']}",
-        f"Skor B: {p*100:.1f}%",
-        f"Skor K: {(1-p)*100:.1f}%",
-        f"Sinyal: {signal}",
+        "🎯 PREDIKSI AKHIR",
+        f"➡️ {prediction}",
+        f"Skor model B: {p_b * 100:.1f}%",
+        f"Skor model K: {p_k * 100:.1f}%",
+        f"Status: {result['signal']}",
         "",
-        "🔬 AUDIT MODEL",
-        f"Model backtest terbaik: {best_text}",
-        "Model: frequency, recency, transition, Markov 1-3, pattern",
+        "🧠 MODEL INTELLIGENCE",
+        f"Model lolos pengujian: {eligible_text}",
+        f"Model terbaik: {best_text}",
         "",
-        "🎲 RNG DIAGNOSTICS",
+        "⚖️ PERBANDINGAN BACKTEST",
+        f"Mayoritas: {majority_text}",
+        f"Netral 50:50: {random_text}",
+        "",
+        "🎲 RNG STATISTICAL LAB",
         f"Entropy: {h:.3f} bit",
         f"Autocorrelation: {auto:.3f}",
-        f"Runs teramati: {runs_count(seq)}",
-        f"Monte Carlo p-value: {rng_p:.3f}" if rng_p is not None else "Monte Carlo: data kurang",
-        f"Interpretasi: {rng_label}",
+        f"Runs: {count_runs(seq)}",
+        f"Monte Carlo p-value: {rng_text}",
         "",
-        "📈 RIWAYAT TERAKHIR",
-        f"Streak: {side} x{streak}",
-        " ".join(seq[-10:]),
+        "🔎 PATTERN SCANNER",
+        f"Streak terakhir: {last_side} x{streak}",
+        f"20 hasil: {' '.join(seq)}",
         "",
-        "⚠️ PENTING",
-        "Skor model bukan peluang menang terkalibrasi.",
-        "Tidak ada metode ini yang dapat membongkar RNG Telegram.",
-        "Jika hasil independen, history tidak memberi keunggulan prediksi.",
+        "⚙️ ENGINE",
+        "Anti-Majority + Markov + Transition",
+        "Streak + Alternation + Cycle Scanner",
+        "Walk-forward + Adaptive Ensemble",
+        f"Monte Carlo: {SIMULATIONS:,} simulasi",
+        "",
+        "⚠️ CATATAN PENTING",
+        "Skor bukan peluang menang terkalibrasi.",
+        "Hasil netral berarti belum ada keunggulan terbukti.",
+        "Simulasi tidak membongkar RNG Telegram."
     ]
 
     return "\n".join(lines)
 
 
-# =====================================================
-# TELEGRAM
-# =====================================================
+# =========================================================
+# 9. TELEGRAM
+# =========================================================
 
-def send_message(chat_id, text):
+def send_message(chat_id, message):
     if not BOT_TOKEN:
-        return
+        return False
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = (
+        f"https://api.telegram.org/bot"
+        f"{BOT_TOKEN}/sendMessage"
+    )
 
-    data = json.dumps({
+    payload = {
         "chat_id": chat_id,
-        "text": text,
+        "text": message,
         "disable_web_page_preview": True
-    }).encode()
+    }
 
-    req = urllib.request.Request(
+    request = urllib.request.Request(
         url,
-        data=data,
-        headers={"Content-Type": "application/json"}
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST"
     )
 
     try:
-        urllib.request.urlopen(req, timeout=12).read()
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status == 200
     except Exception:
-        pass
+        return False
 
 
 def process_update(update):
-    msg = (
+    message = (
         update.get("message")
         or update.get("edited_message")
         or update.get("channel_post")
     )
 
-    if not msg:
+    if not message:
         return
 
-    chat_id = msg.get("chat", {}).get("id")
-    text = msg.get("text") or msg.get("caption") or ""
+    chat_id = message.get("chat", {}).get("id")
+    text = message.get("text") or message.get("caption") or ""
 
     if not chat_id or not text:
         return
@@ -466,8 +640,9 @@ def process_update(update):
     if text.strip().lower().startswith("/start"):
         send_message(
             chat_id,
-            "🧠 DADUGO AI V100+++++ AKTIF\n\n"
-            "Kirim history GAME B/K maksimal 20 baris."
+            "👑 DADUGO V1000 DEWA AKTIF\n\n"
+            "Kirim maksimal 20 baris GAME B/K.\n"
+            "Bot akan membaca dan menganalisis otomatis."
         )
         return
 
@@ -477,22 +652,24 @@ def process_update(update):
         if "GAME" in text.upper():
             send_message(
                 chat_id,
-                "Format tidak terbaca.\n"
-                "Contoh: GAME 573 : B 2-0 31.14"
+                "⚠️ Format tidak terbaca.\n\n"
+                "Contoh:\n"
+                "GAME 573 : B 2-0 31.14\n"
+                "GAME 574 : K 2-1 7.20"
             )
         return
 
     send_message(chat_id, analyze(games))
 
 
-# =====================================================
-# VERCEL HANDLER
-# =====================================================
+# =========================================================
+# 10. VERCEL WEBHOOK
+# =========================================================
 
 class handler(BaseHTTPRequestHandler):
 
     def reply(self, status, payload):
-        data = json.dumps(payload).encode()
+        data = json.dumps(payload).encode("utf-8")
 
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -502,22 +679,25 @@ class handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.reply(200, {
-            "status": "Dadugo AI V100+++++ aktif",
+            "status": "Dadugo V1000 DEWA aktif",
             "storage": "none",
             "max_games": MAX_GAMES
         })
 
     def do_POST(self):
         if WEBHOOK_SECRET:
-            token = self.headers.get(
+            received = self.headers.get(
                 "X-Telegram-Bot-Api-Secret-Token", ""
             )
-            if token != WEBHOOK_SECRET:
+
+            if received != WEBHOOK_SECRET:
                 self.reply(403, {"ok": False})
                 return
 
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            length = int(
+                self.headers.get("Content-Length", "0")
+            )
 
             if length <= 0 or length > 1000000:
                 self.reply(400, {"ok": False})
@@ -527,6 +707,7 @@ class handler(BaseHTTPRequestHandler):
             update = json.loads(raw.decode("utf-8"))
 
             process_update(update)
+
             self.reply(200, {"ok": True})
 
         except Exception:
