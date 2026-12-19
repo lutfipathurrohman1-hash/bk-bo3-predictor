@@ -2,106 +2,33 @@ import os
 import re
 import json
 import urllib.request
-import urllib.error
 from http.server import BaseHTTPRequestHandler
 
-def send_telegram(method, data):
+
+def telegram(method, data):
     token = os.environ["BOT_TOKEN"]
     url = f"https://api.telegram.org/bot{token}/{method}"
-    request = urllib.request.Request(
+
+    req = urllib.request.Request(
         url,
         data=json.dumps(data).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST"
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
+
+    with urllib.request.urlopen(req, timeout=20) as response:
         return json.loads(response.read().decode("utf-8"))
 
-def redis(commands):
-    url = os.environ["UPSTASH_REDIS_REST_URL"].rstrip("/")
-    token = os.environ["UPSTASH_REDIS_REST_TOKEN"]
 
-    request = urllib.request.Request(
-        url + "/pipeline",
-        data=json.dumps(commands).encode("utf-8"),
-        headers={
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json"
-        },
-        method="POST"
-    )
-
-    with urllib.request.urlopen(request, timeout=20) as response:
-        results = json.loads(response.read().decode("utf-8"))
-
-    for item in results:
-        if item.get("error"):
-            raise Exception(item["error"])
-
-    return [item.get("result") for item in results]
-
-def analyze(history):
-    if not history:
-        return "Belum ada history untuk dianalisis."
-
-    weights = {"B": 0, "K": 0}
-
-    for index, item in enumerate(history):
-        weights[item["result"]] += index + 1
-
-    transitions = {
-        "B": {"B": 0, "K": 0},
-        "K": {"B": 0, "K": 0}
-    }
-
-    for previous, current in zip(history, history[1:]):
-        transitions[previous["result"]][current["result"]] += 1
-
-    total = weights["B"] + weights["K"]
-    big = weights["B"] / total * 100
-    small = weights["K"] / total * 100
-
-    last = history[-1]["result"]
-    row = transitions[last]
-    count = row["B"] + row["K"]
-
-    if count:
-        next_big = row["B"] / count * 100
-        next_small = row["K"] / count * 100
-        big = big * 0.65 + next_big * 0.35
-        small = small * 0.65 + next_small * 0.35
-
-    total = big + small
-    big = round(big / total * 100)
-    small = 100 - big
-
-    prediction = "BESAR (B)" if big >= small else "KECIL (K)"
-
-    return (
-        "🎯 PREDIKSI GAME BERIKUTNYA\n\n"
-        f"🔵 BESAR (B): {big}%\n"
-        f"🔴 KECIL (K): {small}%\n\n"
-        f"📚 History dianalisis: {len(history)} GAME\n"
-        f"📌 Hasil terakhir: {last}\n"
-        f"🤖 Estimasi pola: {prediction}\n\n"
-        "⚠️ Prediksi statistik, bukan jaminan hasil."
-    )
-
-def process_history(message, chat_id):
+def parse_history(message):
     pattern = re.compile(
         r"GAME\s*(\d+)\s*:\s*([BK])\s+(2-0|2-1|0-2|1-2)",
         re.IGNORECASE
     )
 
-    matches = pattern.findall(message)
+    games = {}
 
-    if not matches:
-        return None
-
-    key = f"history:{chat_id}"
-    added = 0
-
-    for game_id, result, score in matches:
+    for game_id, result, score in pattern.findall(message):
         result = result.upper()
 
         if result == "B" and score not in ("2-0", "2-1"):
@@ -110,53 +37,168 @@ def process_history(message, chat_id):
         if result == "K" and score not in ("0-2", "1-2"):
             continue
 
-        saved = redis([[
-            "SET", f"seen:{chat_id}:{game_id}", "1", "NX"
-        ]])[0]
+        games[int(game_id)] = {
+            "id": int(game_id),
+            "result": result,
+            "score": score
+        }
 
-        if saved == "OK":
-            record = json.dumps({
-                "id": int(game_id),
-                "result": result,
-                "score": score
-            })
+    # Urutkan GAME dari nomor terkecil ke terbesar
+    return [games[key] for key in sorted(games)][-20:]
 
-            redis([
-                ["HSET", key, game_id, record],
-                ["ZADD", key + ":ids", int(game_id), game_id],
-                ["ZREMRANGEBYRANK", key + ":ids", 0, -21]
-            ])
 
-            added += 1
+def percentage(sequence):
+    if not sequence:
+        return 50, 50
 
-    ids = redis([[
-        "ZREVRANGE", key + ":ids", 0, 19
-    ]])[0] or []
+    big = sequence.count("B")
+    small = sequence.count("K")
+    total = big + small
 
-    if not ids:
-        return "Belum ada history GAME yang tersimpan."
+    return big / total * 100, small / total * 100
 
-    records = redis([
-        ["HGET", key, game_id] for game_id in ids
-    ])
 
-    history = [
-        json.loads(record)
-        for record in reversed(records)
-        if record
-    ]
+def weighted_frequency(sequence):
+    big = 0
+    small = 0
 
-    if added == 0:
+    for index, result in enumerate(sequence):
+        weight = index + 1
+
+        if result == "B":
+            big += weight
+        else:
+            small += weight
+
+    total = big + small
+
+    if total == 0:
+        return 50, 50
+
+    return big / total * 100, small / total * 100
+
+
+def transition_analysis(sequence):
+    if len(sequence) < 2:
+        return 50, 50
+
+    last = sequence[-1]
+    big = 1
+    small = 1
+
+    for previous, current in zip(sequence, sequence[1:]):
+        if previous == last:
+            if current == "B":
+                big += 1
+            else:
+                small += 1
+
+    total = big + small
+    return big / total * 100, small / total * 100
+
+
+def analyze(games):
+    sequence = [game["result"] for game in games]
+    total = len(sequence)
+
+    if total == 0:
+        return "Belum ada history yang bisa dianalisis."
+
+    # Analisis frekuensi keseluruhan
+    all_b, all_k = percentage(sequence)
+
+    # Analisis bobot hasil terbaru
+    weighted_b, weighted_k = weighted_frequency(sequence)
+
+    # Analisis 10 dan 5 hasil terbaru
+    last10 = sequence[-10:]
+    last5 = sequence[-5:]
+
+    recent10_b, recent10_k = percentage(last10)
+    recent5_b, recent5_k = percentage(last5)
+
+    # Analisis perpindahan hasil
+    markov_b, markov_k = transition_analysis(sequence)
+
+    # Gabungan beberapa metode
+    big = (
+        weighted_b * 0.40
+        + recent10_b * 0.25
+        + recent5_b * 0.15
+        + markov_b * 0.20
+    )
+
+    small = (
+        weighted_k * 0.40
+        + recent10_k * 0.25
+        + recent5_k * 0.15
+        + markov_k * 0.20
+    )
+
+    total_score = big + small
+    big = round(big / total_score * 100)
+    small = 100 - big
+
+    prediction = "BESAR (B)" if big >= small else "KECIL (K)"
+
+    # Menghitung streak terakhir
+    last_result = sequence[-1]
+    streak = 0
+
+    for result in reversed(sequence):
+        if result == last_result:
+            streak += 1
+        else:
+            break
+
+    # Rincian frekuensi
+    count_b = sequence.count("B")
+    count_k = sequence.count("K")
+
+    # Ringkasan urutan terbaru
+    recent_sequence = " - ".join(sequence[-10:])
+
+    return (
+        "🤖 ANALISIS DADUGO\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"🎯 PREDIKSI BERIKUTNYA: {prediction}\n\n"
+        f"🔵 BESAR (B): {big}%\n"
+        f"🔴 KECIL (K): {small}%\n\n"
+        "📊 ANALISIS HISTORY\n"
+        f"Total GAME: {total}\n"
+        f"BESAR: {count_b} kali\n"
+        f"KECIL: {count_k} kali\n\n"
+        "🧠 ANALISIS POLA\n"
+        f"Frekuensi B/K: {round(all_b)}% / {round(all_k)}%\n"
+        f"Bobot terbaru: {round(weighted_b)}% / {round(weighted_k)}%\n"
+        f"10 terakhir: {round(recent10_b)}% / {round(recent10_k)}%\n"
+        f"5 terakhir: {round(recent5_b)}% / {round(recent5_k)}%\n"
+        f"Transisi pola: {round(markov_b)}% / {round(markov_k)}%\n\n"
+        f"🔥 Streak terakhir: {last_result} x{streak}\n"
+        f"Urutan 10 terakhir:\n{recent_sequence}\n\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⚠️ Estimasi berdasarkan pola historis, "
+        "bukan jaminan hasil acak."
+    )
+
+
+def process_message(message):
+    games = parse_history(message)
+
+    if not games:
         return (
-            "ℹ️ Semua GAME tersebut sudah pernah disimpan.\n\n"
-            + analyze(history)
+            "❌ History tidak ditemukan.\n\n"
+            "Contoh format:\n"
+            "GAME 487 : B 2-0 3.00\n"
+            "GAME 488 : K 0-2 2.50\n\n"
+            "Kirim maksimal 20 GAME dalam satu pesan."
         )
 
     return (
-        f"✅ {added} hasil baru disimpan.\n"
-        f"📚 Total history: {len(history)} / 20\n\n"
-        + analyze(history)
+        f"✅ {len(games)} GAME berhasil dibaca.\n\n"
+        + analyze(games)
     )
+
 
 class handler(BaseHTTPRequestHandler):
 
@@ -170,23 +212,25 @@ class handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.respond(200, {
-            "status": "Bot webhook aktif",
-            "message": "Menunggu pesan Telegram"
+            "status": "Bot Dadugo aktif",
+            "storage": "Tidak menggunakan database"
         })
 
     def do_POST(self):
         try:
             secret = os.environ.get("WEBHOOK_SECRET", "")
-            received_secret = self.headers.get(
+            received = self.headers.get(
                 "X-Telegram-Bot-Api-Secret-Token", ""
             )
 
-            if secret and secret != received_secret:
+            if secret and secret != received:
                 self.respond(403, {"error": "Secret tidak cocok"})
                 return
 
             length = int(self.headers.get("Content-Length", 0))
-            update = json.loads(self.rfile.read(length) or b"{}")
+            update = json.loads(
+                self.rfile.read(length) or b"{}"
+            )
 
             message = (
                 update.get("message")
@@ -201,35 +245,21 @@ class handler(BaseHTTPRequestHandler):
             chat_id = message["chat"]["id"]
             text = message.get("text", "")
 
-            if not text:
-                reply = "Kirim history dalam bentuk teks, bukan foto."
-            elif text.startswith("/start"):
+            if text.startswith("/start"):
                 reply = (
                     "🤖 BOT DADUGO AKTIF!\n\n"
-                    "Kirim atau teruskan history GAME ke sini.\n"
-                    "Contoh:\n"
-                    "GAME 487 : B 2-0 3.00"
+                    "Kirim 20 history GAME terbaru sekaligus.\n"
+                    "Bot akan langsung menganalisis dan "
+                    "memberikan estimasi B/K."
                 )
+
+            elif text:
+                reply = process_message(text)
+
             else:
-                try:
-                    reply = process_history(text, chat_id)
+                reply = "Kirim history dalam bentuk teks."
 
-                    if reply is None:
-                        reply = (
-                            "❌ Format tidak dikenali.\n\n"
-                            "Contoh format:\n"
-                            "GAME 487 : B 2-0 3.00"
-                        )
-
-                except Exception as error:
-                    print("PROCESS ERROR:", repr(error))
-                    reply = (
-                        "⚠️ Pesan diterima, tetapi ada masalah "
-                        "saat menyimpan atau menganalisis history. "
-                        "Periksa Environment Variables Redis di Vercel."
-                    )
-
-            send_telegram("sendMessage", {
+            telegram("sendMessage", {
                 "chat_id": chat_id,
                 "text": reply
             })
@@ -239,3 +269,4 @@ class handler(BaseHTTPRequestHandler):
         except Exception as error:
             print("WEBHOOK ERROR:", repr(error))
             self.respond(200, {"ok": False, "error": str(error)})
+            
