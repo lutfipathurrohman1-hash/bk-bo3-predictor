@@ -1,3 +1,4 @@
+
 import os
 import re
 import json
@@ -6,37 +7,43 @@ import base64
 import math
 import urllib.request
 import urllib.parse
-from http.server import BaseHTTPRequestHandler
 from collections import Counter
+from http.server import BaseHTTPRequestHandler
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-VERSION = "V200000+++++"
-MARKER = "DADUGO_V200000_DATA:"
+VERSION = "V300000+++++"
+MARKER = "DADUGO_V300000_DATA:"
 MAX_GAMES = 20
 
+GAME_RE = re.compile(
+    r"GAME\s*(\d+)\s*[:：\-]\s*([BK])\b",
+    re.IGNORECASE
+)
 
-# =========================
-# TELEGRAM API
-# =========================
+
+# ==========================================
+# TELEGRAM
+# ==========================================
 
 def telegram(method, data):
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN belum diatur")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    payload = urllib.parse.urlencode(data).encode()
+    body = urllib.parse.urlencode(data).encode()
 
-    req = urllib.request.Request(url, data=payload)
+    req = urllib.request.Request(url, data=body)
+
     with urllib.request.urlopen(req, timeout=20) as response:
         return json.loads(response.read().decode())
 
 
-def send_message(chat_id, text, reply_markup=None, reply_to=None):
+def send_message(chat_id, message, reply_markup=None):
     data = {
         "chat_id": chat_id,
-        "text": text,
+        "text": message,
         "parse_mode": "HTML",
         "disable_web_page_preview": "true"
     }
@@ -44,27 +51,18 @@ def send_message(chat_id, text, reply_markup=None, reply_to=None):
     if reply_markup:
         data["reply_markup"] = json.dumps(reply_markup)
 
-    if reply_to:
-        data["reply_to_message_id"] = reply_to
-
     return telegram("sendMessage", data)
 
 
-# =========================
-# PARSER HISTORY
-# =========================
-
-GAME_RE = re.compile(
-    r"^\s*GAME\s*(\d+)\s*[:：\-]\s*([BK])\b",
-    re.IGNORECASE
-)
-
+# ==========================================
+# HISTORY PARSER
+# ==========================================
 
 def parse_history(raw):
-    games = []
+    games = {}
 
     for line in raw.splitlines():
-        match = GAME_RE.search(line.strip())
+        match = GAME_RE.search(line)
 
         if not match:
             continue
@@ -72,33 +70,32 @@ def parse_history(raw):
         game_id = match.group(1)
         result = match.group(2).upper()
 
-        games.append({
+        games[game_id] = {
             "id": game_id,
             "result": result
-        })
+        }
 
-    # Hilangkan duplikat berdasarkan ID game.
-    unique = {}
-    for game in games:
-        unique[game["id"]] = game
+    result = list(games.values())
+    result.sort(key=lambda x: int(x["id"]))
 
-    games = list(unique.values())
-
-    # Urutkan berdasarkan nomor game.
-    games.sort(key=lambda x: int(x["id"]))
-
-    return games[-MAX_GAMES:]
+    return result[-MAX_GAMES:]
 
 
-# =========================
-# MARKER DATA
-# =========================
+# ==========================================
+# DATA MARKER
+# ==========================================
 
 def encode_data(data):
-    raw = json.dumps(data, separators=(",", ":")).encode()
+    raw = json.dumps(
+        data,
+        separators=(",", ":")
+    ).encode()
+
     compressed = zlib.compress(raw, 9)
-    encoded = base64.urlsafe_b64encode(compressed).decode()
-    return MARKER + encoded
+
+    return MARKER + base64.urlsafe_b64encode(
+        compressed
+    ).decode()
 
 
 def decode_data(text):
@@ -114,452 +111,594 @@ def decode_data(text):
         return None
 
     try:
-        compressed = base64.urlsafe_b64decode(match.group(1))
-        raw = zlib.decompress(compressed)
-        return json.loads(raw.decode())
+        raw = base64.urlsafe_b64decode(
+            match.group(1)
+        )
+
+        return json.loads(
+            zlib.decompress(raw).decode()
+        )
     except Exception:
         return None
 
 
-# =========================
-# STATISTIK DASAR
-# =========================
+# ==========================================
+# MATEMATIKA DASAR
+# ==========================================
 
-def clamp(value, low=0.05, high=0.95):
-    return max(low, min(high, value))
+def clamp(x, low=0.05, high=0.95):
+    return max(low, min(high, x))
 
 
-def probability_b(values, alpha=1.0):
+def sigmoid(x):
+    if x > 30:
+        return 1.0
+    if x < -30:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def prob_b(values, alpha=2.0):
     if not values:
         return 0.5
 
-    b = sum(1 for x in values if x == "B")
+    b = values.count("B")
     k = len(values) - b
 
-    return (b + alpha) / (len(values) + 2 * alpha)
+    return (b + alpha) / (
+        len(values) + 2 * alpha
+    )
 
 
-def brier_score(predictions):
-    if not predictions:
+def brier_score(pairs):
+    if not pairs:
         return None
 
     return sum(
-        (p - (1.0 if actual == "B" else 0.0)) ** 2
-        for p, actual in predictions
-    ) / len(predictions)
+        (p - (1 if actual == "B" else 0)) ** 2
+        for p, actual in pairs
+    ) / len(pairs)
 
 
-# =========================
-# MODEL-MODEL POLA
-# =========================
+# ==========================================
+# RECENT PATTERN ENGINE
+# ==========================================
 
 def recent_model(seq, window):
     data = seq[-window:]
 
-    if len(data) < 3:
+    if len(data) < 4:
         return None
 
-    return probability_b(data, alpha=2.0)
+    return prob_b(data, alpha=3.0)
 
+
+def transition_model(seq):
+    if len(seq) < 6:
+        return None
+
+    context = seq[-1]
+    following = []
+
+    for i in range(len(seq) - 1):
+        if seq[i] == context:
+            following.append(seq[i + 1])
+
+    if len(following) < 3:
+        return None
+
+    return prob_b(following, alpha=3.0)
+
+
+# ==========================================
+# MARKOV
+# ==========================================
 
 def markov_model(seq, order):
-    if len(seq) <= order + 2:
+    if len(seq) <= order + 3:
         return None
 
     context = tuple(seq[-order:])
-    next_results = []
+    following = []
 
     for i in range(order, len(seq)):
         if tuple(seq[i-order:i]) == context:
-            next_results.append(seq[i])
+            following.append(seq[i])
 
-    # Jangan percaya pola yang cuma muncul sekali.
-    if len(next_results) < 3:
+    if len(following) < 3:
         return None
 
-    # Smoothing lebih kuat untuk sampel kecil.
-    return probability_b(next_results, alpha=3.0)
+    return prob_b(following, alpha=3.5)
 
+
+# ==========================================
+# DNA / N-GRAM
+# ==========================================
 
 def dna_model(seq, size):
-    if len(seq) <= size + 2:
+    if len(seq) <= size + 3:
         return None
 
     context = tuple(seq[-size:])
-    matches = []
+    following = []
 
     for i in range(size, len(seq)):
         if tuple(seq[i-size:i]) == context:
-            matches.append(seq[i])
+            following.append(seq[i])
 
-    if len(matches) < 3:
+    if len(following) < 3:
         return None
 
-    return probability_b(matches, alpha=3.5)
+    return prob_b(following, alpha=4.0)
+
+
+# ==========================================
+# STREAK ANALYSIS
+# ==========================================
+
+def current_streak(seq):
+    if not seq:
+        return 0
+
+    color = seq[-1]
+    count = 0
+
+    for value in reversed(seq):
+        if value != color:
+            break
+        count += 1
+
+    return count
 
 
 def streak_model(seq):
-    if len(seq) < 5:
+    if len(seq) < 7:
         return None
 
-    last = seq[-1]
-    length = 1
+    current_color = seq[-1]
+    target_length = current_streak(seq)
+    following = []
 
-    for i in range(len(seq) - 2, -1, -1):
-        if seq[i] == last:
-            length += 1
-        else:
-            break
-
-    outcomes = []
-
-    # Cari streak historis dengan panjang yang sama.
     i = 0
 
     while i < len(seq) - 1:
         color = seq[i]
         start = i
 
-        while i + 1 < len(seq) and seq[i + 1] == color:
+        while (
+            i + 1 < len(seq)
+            and seq[i + 1] == color
+        ):
             i += 1
 
-        run_length = i - start + 1
+        length = i - start + 1
 
-        # Hanya gunakan streak yang sudah selesai.
-        if i + 1 < len(seq):
-            if color == last and run_length == length:
-                outcomes.append(seq[i + 1])
+        if (
+            color == current_color
+            and length == target_length
+            and i + 1 < len(seq)
+        ):
+            following.append(seq[i + 1])
 
         i += 1
 
-    if len(outcomes) < 3:
+    if len(following) < 3:
         return None
 
-    return probability_b(outcomes, alpha=3.0)
+    return prob_b(following, alpha=3.5)
 
 
-def transition_model(seq):
-    if len(seq) < 5:
-        return None
+# ==========================================
+# ALTERNATION / SEQUENCE STRUCTURE
+# ==========================================
 
-    last = seq[-1]
-    outcomes = []
-
-    for i in range(len(seq) - 1):
-        if seq[i] == last:
-            outcomes.append(seq[i + 1])
-
-    if len(outcomes) < 4:
-        return None
-
-    return probability_b(outcomes, alpha=3.0)
-
-
-def alternation_model(seq):
+def sequence_model(seq):
     if len(seq) < 6:
         return None
 
     context = tuple(seq[-2:])
-    outcomes = []
+    following = []
 
     for i in range(2, len(seq)):
         if tuple(seq[i-2:i]) == context:
-            outcomes.append(seq[i])
+            following.append(seq[i])
 
-    if len(outcomes) < 3:
+    if len(following) < 3:
         return None
 
-    return probability_b(outcomes, alpha=3.0)
+    return prob_b(following, alpha=3.5)
 
 
-def period_model(seq):
-    if len(seq) < 10:
-        return None
+def alternation_rate(seq):
+    if len(seq) < 2:
+        return 0
 
-    candidates = []
+    changes = sum(
+        1 for i in range(1, len(seq))
+        if seq[i] != seq[i-1]
+    )
 
-    for lag in range(2, min(7, len(seq) // 2 + 1)):
-        matches = []
-
-        for i in range(lag, len(seq) - 1):
-            if seq[i] == seq[i - lag]:
-                matches.append(seq[i + 1])
-
-        if len(matches) >= 4:
-            p = probability_b(matches, alpha=4.0)
-            candidates.append((len(matches), p))
-
-    if not candidates:
-        return None
-
-    # Pilih bukti dengan jumlah sampel paling banyak.
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    return candidates[0][1]
+    return changes / (len(seq) - 1)
 
 
-# =========================
+# ==========================================
 # ENSEMBLE
-# =========================
+# ==========================================
 
 def raw_ensemble(seq):
     models = []
 
-    # Bobot sengaja dibatasi agar model yang mirip
-    # tidak mendominasi hasil secara berlebihan.
     recent_weights = {
-        5: 1.2,
-        8: 1.0,
-        12: 0.7,
-        20: 0.4
+        5: 1.0,
+        8: 0.8,
+        12: 0.55,
+        20: 0.3
     }
 
     for window, weight in recent_weights.items():
         p = recent_model(seq, window)
+
         if p is not None:
-            models.append((f"Recent-{window}", p, weight))
+            models.append((
+                f"Recent-{window}",
+                p,
+                weight
+            ))
 
     for order in (1, 2, 3):
         p = markov_model(seq, order)
-        if p is not None:
-            models.append((f"Markov-{order}", p, 0.8))
 
-    for size in (2, 3, 4, 5):
+        if p is not None:
+            models.append((
+                f"Markov-{order}",
+                p,
+                0.65
+            ))
+
+    for size in (2, 3, 4):
         p = dna_model(seq, size)
-        if p is not None:
-            models.append((f"DNA-{size}", p, 0.65))
 
-    p = streak_model(seq)
-    if p is not None:
-        models.append(("Streak", p, 0.65))
+        if p is not None:
+            models.append((
+                f"DNA-{size}",
+                p,
+                0.55
+            ))
 
     p = transition_model(seq)
-    if p is not None:
-        models.append(("Transition", p, 0.7))
 
-    p = alternation_model(seq)
     if p is not None:
-        models.append(("Alternation", p, 0.6))
+        models.append((
+            "Transition",
+            p,
+            0.55
+        ))
 
-    p = period_model(seq)
+    p = streak_model(seq)
+
     if p is not None:
-        models.append(("Period", p, 0.35))
+        models.append((
+            "Streak",
+            p,
+            0.45
+        ))
+
+    p = sequence_model(seq)
+
+    if p is not None:
+        models.append((
+            "Sequence",
+            p,
+            0.5
+        ))
 
     if not models:
         return 0.5, []
 
-    total_weight = sum(weight for _, _, weight in models)
+    total_weight = sum(
+        weight for _, _, weight in models
+    )
 
-    result = sum(
-        p * weight for _, p, weight in models
+    combined = sum(
+        p * weight
+        for _, p, weight in models
     ) / total_weight
 
-    return clamp(result), models
+    return clamp(combined), models
 
 
-# =========================
-# BACKTEST TANPA DATA MASA DEPAN
-# =========================
+# ==========================================
+# WALK-FORWARD TEST
+# ==========================================
 
 def walk_forward(seq):
     tests = []
 
-    # Butuh minimal 8 data sebelum menguji hasil berikutnya.
     for end in range(8, len(seq)):
         train = seq[:end]
         actual = seq[end]
 
-        p, _ = raw_ensemble(train)
+        model_p, _ = raw_ensemble(train)
 
         last = train[-1]
-        last_p = 0.75 if last == "B" else 0.25
-        flip_p = 0.25 if last == "B" else 0.75
-        majority_p = probability_b(train, alpha=1.0)
+
+        last_p = 0.65 if last == "B" else 0.35
+        flip_p = 0.35 if last == "B" else 0.65
+
+        majority_p = prob_b(train, alpha=2.0)
 
         tests.append({
             "actual": actual,
-            "model": p,
+            "model": model_p,
             "last": last_p,
             "flip": flip_p,
             "majority": majority_p,
-            "random": 0.5
+            "neutral": 0.5
         })
 
     if len(tests) < 5:
         return None
 
-    actual_pairs = [
-        (x["model"], x["actual"]) for x in tests
+    model_pairs = [
+        (x["model"], x["actual"])
+        for x in tests
     ]
 
-    baseline_pairs = {
-        "last": [(x["last"], x["actual"]) for x in tests],
-        "flip": [(x["flip"], x["actual"]) for x in tests],
-        "majority": [(x["majority"], x["actual"]) for x in tests],
-        "random": [(x["random"], x["actual"]) for x in tests]
-    }
+    baselines = {}
 
-    model_score = brier_score(actual_pairs)
+    for name in ("last", "flip", "majority", "neutral"):
+        pairs = [
+            (x[name], x["actual"])
+            for x in tests
+        ]
 
-    baseline_scores = {
-        name: brier_score(pairs)
-        for name, pairs in baseline_pairs.items()
-    }
-
-    best_baseline = min(baseline_scores.values())
+        baselines[name] = brier_score(pairs)
 
     return {
         "count": len(tests),
-        "model": model_score,
-        "baselines": baseline_scores,
-        "best_baseline": best_baseline
+        "model": brier_score(model_pairs),
+        "baselines": baselines
     }
 
 
-def validated_probability(seq):
+# ==========================================
+# CONFIDENCE SHRINKAGE
+# ==========================================
+
+def validated_prediction(seq):
     p, models = raw_ensemble(seq)
-    backtest = walk_forward(seq)
+    test = walk_forward(seq)
 
-    if backtest is None:
-        # Bukti terlalu sedikit: tarik prediksi mendekati 50%.
-        p = 0.5 + (p - 0.5) * 0.35
-        status = "DATA UJI MASIH SEDIKIT"
+    if test is None:
+        p = 0.5 + (p - 0.5) * 0.25
+        status = "BUKTI TERBATAS"
+
     else:
-        model_score = backtest["model"]
-        best = backtest["best_baseline"]
+        baseline = min(test["baselines"].values())
 
-        # Jika kalah dari baseline, kurangi kekuatan prediksi.
-        if model_score >= best:
-            p = 0.5 + (p - 0.5) * 0.25
-            status = "MODEL BELUM MENGALAHKAN BASELINE"
+        if test["model"] >= baseline:
+            p = 0.5 + (p - 0.5) * 0.20
+            status = "BELUM MENGALAHKAN BASELINE"
         else:
-            # Keunggulan kecil tidak dianggap bukti kuat.
-            improvement = best - model_score
-            factor = min(0.85, 0.35 + improvement * 5)
+            improvement = baseline - test["model"]
+
+            factor = min(
+                0.65,
+                0.25 + improvement * 4
+            )
+
             p = 0.5 + (p - 0.5) * factor
-            status = "MODEL LULUS UJI INTERNAL"
+            status = "LULUS UJI INTERNAL"
 
-    return clamp(p), models, backtest, status
+    return clamp(p), models, test, status
 
 
-# =========================
-# ANALISIS DADU
-# =========================
+# ==========================================
+# DICE PATTERN ENGINE
+# ==========================================
 
-def analyze_dice(raw):
+def theoretical_sum_distribution(number_of_dice):
+    distribution = {0: 1}
+
+    for _ in range(number_of_dice):
+        new_distribution = {}
+
+        for old_sum, count in distribution.items():
+            for face in range(1, 7):
+                total = old_sum + face
+
+                new_distribution[total] = (
+                    new_distribution.get(total, 0) + count
+                )
+
+        distribution = new_distribution
+
+    return distribution
+
+
+def dice_analysis(raw):
     digits = [int(x) for x in raw]
+    n = len(digits)
 
     counts = Counter(digits)
 
-    pairs = []
-    for i in range(len(digits) - 1):
-        pairs.append(str(digits[i]) + str(digits[i + 1]))
+    total = sum(digits)
+    odd = sum(x % 2 for x in digits)
+    even = n - odd
 
-    triplets = []
-    if len(digits) == 3:
-        triplets.append("".join(map(str, digits)))
+    pairs = [
+        f"{digits[i]}{digits[i+1]}"
+        for i in range(n - 1)
+    ]
+
+    differences = [
+        digits[i+1] - digits[i]
+        for i in range(n - 1)
+    ]
+
+    repeated = [
+        str(face)
+        for face, count in counts.items()
+        if count > 1
+    ]
+
+    distribution = theoretical_sum_distribution(n)
+    total_combinations = 6 ** n
+
+    sum_probability = (
+        distribution.get(total, 0)
+        / total_combinations
+    )
 
     return {
         "digits": digits,
-        "sum": sum(digits),
-        "odd": sum(1 for x in digits if x % 2),
-        "even": sum(1 for x in digits if x % 2 == 0),
         "counts": counts,
+        "sum": total,
+        "odd": odd,
+        "even": even,
         "pairs": pairs,
-        "triplets": triplets
+        "differences": differences,
+        "repeated": repeated,
+        "sum_probability": sum_probability,
+        "min": min(digits),
+        "max": max(digits)
     }
 
 
-# =========================
-# FORMAT HASIL
-# =========================
+# ==========================================
+# REPORT
+# ==========================================
 
 def build_report(games, dice):
     seq = [x["result"] for x in games]
-    p, models, backtest, status = validated_probability(seq)
 
-    # Pilihan selalu B atau K.
+    p, models, test, status = validated_prediction(seq)
+
+    # Hanya satu pilihan final.
     choice = "B" if p >= 0.5 else "K"
-    other = "K" if choice == "B" else "B"
 
-    strength = abs(p - 0.5) * 200
+    signal = abs(p - 0.5) * 200
 
-    dice_data = analyze_dice(dice)
-    counts = dice_data["counts"]
+    d = dice_analysis(dice)
 
-    b_count = seq.count("B")
-    k_count = seq.count("K")
+    counts = d["counts"]
 
-    last_five = "".join(seq[-5:])
-    last_ten = "".join(seq[-10:])
+    last5 = "".join(seq[-5:])
+    last10 = "".join(seq[-10:])
 
-    model_lines = []
-    for name, prob, weight in models:
-        direction = "B" if prob > 0.5 else "K" if prob < 0.5 else "NETRAL"
-        model_lines.append(
-            f"• {name}: {direction} ({prob * 100:.1f}%)"
+    model_text = []
+
+    for name, value, weight in models:
+        direction = (
+            "B" if value > 0.5
+            else "K" if value < 0.5
+            else "NETRAL"
         )
 
-    if not model_lines:
-        model_lines.append("• Belum ada pola yang cukup kuat.")
+        model_text.append(
+            f"• {name}: {direction} "
+            f"({value * 100:.1f}%)"
+        )
 
-    if backtest:
+    if not model_text:
+        model_text = [
+            "• Belum ada pola dengan sampel cukup."
+        ]
+
+    if test:
         baseline_text = "\n".join(
             f"• {name}: {score:.4f}"
-            for name, score in backtest["baselines"].items()
+            for name, score in test["baselines"].items()
         )
 
         test_text = (
-            f"Jumlah pengujian: {backtest['count']}\n"
-            f"Brier model: {backtest['model']:.4f}\n"
-            f"Brier baseline:\n{baseline_text}"
+            f"Data uji: {test['count']} game\n"
+            f"Brier model: {test['model']:.4f}\n"
+            f"Baseline:\n{baseline_text}"
         )
     else:
-        test_text = "Data belum cukup untuk pengujian walk-forward."
+        test_text = (
+            "Belum cukup data untuk pengujian."
+        )
 
-    digit_text = ", ".join(
-        f"{digit}={counts.get(digit, 0)}"
-        for digit in range(1, 7)
+    face_text = " | ".join(
+        f"{face}: {counts.get(face, 0)}x"
+        for face in range(1, 7)
+    )
+
+    pair_text = (
+        ", ".join(d["pairs"])
+        if d["pairs"] else "-"
+    )
+
+    diff_text = (
+        ", ".join(map(str, d["differences"]))
+        if d["differences"] else "-"
+    )
+
+    repeat_text = (
+        ", ".join(d["repeated"])
+        if d["repeated"] else "Tidak ada"
     )
 
     return (
         f"🧠 <b>DADUGO {VERSION}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📚 History dianalisis: <b>{len(seq)} game</b>\n"
-        f"📊 B: {b_count} | K: {k_count}\n"
-        f"🔎 5 terakhir: <code>{last_five}</code>\n"
-        f"🔎 10 terakhir: <code>{last_ten}</code>\n"
+        f"📚 History: <b>{len(seq)} game</b>\n"
+        f"Game terakhir: {games[-1]['id']}\n"
+        f"Total B: {seq.count('B')} | "
+        f"Total K: {seq.count('K')}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎲 <b>ANALISIS DADU</b>\n"
+        f"🔬 <b>RECENT PATTERN</b>\n"
+        f"Recent-5: <code>{last5}</code>\n"
+        f"Recent-10: <code>{last10}</code>\n"
+        f"Streak terakhir: {current_streak(seq)}\n"
+        f"Rasio pergantian: "
+        f"{alternation_rate(seq) * 100:.1f}%\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🎲 <b>DICE INTELLIGENCE</b>\n"
         f"Angka: <code>{dice}</code>\n"
-        f"Jumlah digit: {dice_data['sum']}\n"
-        f"Digit ganjil: {dice_data['odd']}\n"
-        f"Digit genap: {dice_data['even']}\n"
-        f"Frekuensi digit: {digit_text}\n"
+        f"Jumlah: {d['sum']}\n"
+        f"Digit ganjil: {d['odd']}\n"
+        f"Digit genap: {d['even']}\n"
+        f"Digit terkecil-terbesar: "
+        f"{d['min']}-{d['max']}\n"
+        f"Frekuensi sisi: {face_text}\n"
+        f"Pasangan: {pair_text}\n"
+        f"Selisih berurutan: {diff_text}\n"
+        f"Digit berulang: {repeat_text}\n"
+        f"Peluang teoritis jumlah ini: "
+        f"{d['sum_probability'] * 100:.2f}%\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🧬 <b>ANALISIS POLA</b>\n"
-        + "\n".join(model_lines)
+        f"🧬 <b>AI PATTERN ENGINE</b>\n"
+        + "\n".join(model_text)
         + "\n━━━━━━━━━━━━━━━━━━\n"
-        f"🧪 <b>UJI MODEL</b>\n"
+        f"🧪 <b>WALK-FORWARD VALIDATION</b>\n"
         f"{test_text}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📌 Status: <b>{status}</b>\n"
-        f"Skor arah model: {p * 100:.1f}% B / {(1-p) * 100:.1f}% K\n"
+        f"Status: <b>{status}</b>\n"
+        f"Skor arah model: "
+        f"{p * 100:.1f}% B / "
+        f"{(1-p) * 100:.1f}% K\n"
+        f"Indikasi sinyal: {signal:.1f}/100\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>PILIHAN: {choice}</b>\n"
-        f"Alternatif: {other}\n"
-        f"Indikasi model: {strength:.1f}/100\n"
+        f"🎯 <b>PILIHAN FINAL: {choice}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ Skor ini bukan peluang menang yang terjamin. "
-        f"Hasil dadu acak tidak dapat dipastikan dari history."
+        f"⚠️ Skor model bukan jaminan peluang menang. "
+        f"Analisis dadu bersifat deskriptif, bukan "
+        f"pembongkar RNG."
     )
 
 
-# =========================
-# PROSES PESAN TELEGRAM
-# =========================
+# ==========================================
+# MESSAGE HANDLER
+# ==========================================
 
 def process_update(update):
-    message = update.get("message") or update.get("edited_message")
+    message = (
+        update.get("message")
+        or update.get("edited_message")
+    )
 
     if not message:
         return
@@ -574,18 +713,22 @@ def process_update(update):
         send_message(
             chat_id,
             f"🤖 <b>DADUGO {VERSION} AKTIF</b>\n\n"
-            "Kirim history game dalam bentuk teks.\n"
+            "Kirim 20 history game dalam bentuk teks.\n"
             "Contoh:\n"
             "<code>GAME 264 : B 2-0 3.00\n"
             "GAME 265 : K 0-2 2.00</code>\n\n"
-            "Setelah history diterima, bot akan meminta angka dadu terbaru."
+            "Bot akan meminta angka dadu setelah "
+            "history diterima."
         )
         return
 
-    # Jika pesan merupakan balasan terhadap prompt angka dadu.
+    # Angka dadu wajib dibalas ke prompt bot.
     replied = message.get("reply_to_message")
+
     if replied:
-        saved = decode_data(replied.get("text", ""))
+        saved = decode_data(
+            replied.get("text", "")
+        )
 
         if saved and saved.get("games"):
             dice = re.sub(r"\D", "", text)
@@ -593,33 +736,34 @@ def process_update(update):
             if len(dice) not in (2, 3):
                 send_message(
                     chat_id,
-                    "❌ Angka dadu harus terdiri dari 2 atau 3 digit. "
-                    "Balas ulang pesan permintaan angka dadu."
+                    "❌ Masukkan 2 atau 3 digit dadu."
                 )
                 return
 
-            if any(int(x) < 1 or int(x) > 6 for x in dice):
+            if any(int(x) not in range(1, 7) for x in dice):
                 send_message(
                     chat_id,
-                    "❌ Setiap digit dadu harus bernilai 1 sampai 6."
+                    "❌ Setiap angka dadu harus 1 sampai 6."
                 )
                 return
 
-            report = build_report(saved["games"], dice)
+            report = build_report(
+                saved["games"],
+                dice
+            )
+
             send_message(chat_id, report)
             return
 
-    # Pesan biasa dianggap sebagai history baru.
     games = parse_history(text)
 
     if len(games) < 5:
         send_message(
             chat_id,
-            "❌ History belum valid.\n\n"
-            "Kirim minimal 5 baris dengan format:\n"
+            "❌ History tidak valid atau kurang dari 5 game.\n\n"
+            "Gunakan format:\n"
             "<code>GAME 264 : B 2-0 3.00</code>\n"
-            "<code>GAME 265 : K 0-2 2.00</code>\n\n"
-            "Huruf B/K harus ada pada setiap baris."
+            "<code>GAME 265 : K 0-2 2.00</code>"
         )
         return
 
@@ -627,56 +771,70 @@ def process_update(update):
     marker = encode_data(saved)
 
     prompt = (
-        "🎲 <b>HISTORY DITERIMA</b>\n"
-        f"Jumlah game: {len(games)}\n"
-        f"Game terakhir: <b>{games[-1]['id']}</b> "
-        f"({games[-1]['result']})\n\n"
-        "Sekarang balas pesan ini dengan angka dadu terbaru "
-        "(2 atau 3 digit).\n\n"
+        "✅ <b>HISTORY DITERIMA</b>\n"
+        f"Jumlah: {len(games)} game\n"
+        f"Game terakhir: <b>{games[-1]['id']}</b>\n"
+        f"Hasil terakhir: <b>{games[-1]['result']}</b>\n\n"
+        "🎲 Sekarang balas pesan ini dengan "
+        "angka dadu terbaru (2 atau 3 digit).\n\n"
         f"<tg-spoiler>{marker}</tg-spoiler>"
     )
 
     send_message(
         chat_id,
         prompt,
-        reply_markup={"force_reply": True, "selective": True}
+        reply_markup={
+            "force_reply": True,
+            "selective": True
+        }
     )
 
 
-# =========================
-# VERCEL HANDLER
-# =========================
+# ==========================================
+# VERCEL
+# ==========================================
 
 class handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.send_response(200)
-        self.send_header("Content-Type", "application/json")
+        self.send_header(
+            "Content-Type",
+            "application/json"
+        )
         self.end_headers()
         self.wfile.write(
-            b'{"status":"Dadugo V200000 aktif"}'
+            b'{"status":"Dadugo V300000 aktif"}'
         )
 
     def do_POST(self):
         try:
             if WEBHOOK_SECRET:
                 secret = self.headers.get(
-                    "X-Telegram-Bot-Api-Secret-Token", ""
+                    "X-Telegram-Bot-Api-Secret-Token",
+                    ""
                 )
+
                 if secret != WEBHOOK_SECRET:
                     self.send_response(403)
                     self.end_headers()
                     self.wfile.write(b'{"ok":false}')
                     return
 
-            length = int(self.headers.get("Content-Length", 0))
+            length = int(
+                self.headers.get("Content-Length", 0)
+            )
+
             body = self.rfile.read(length)
             update = json.loads(body.decode("utf-8"))
 
             process_update(update)
 
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header(
+                "Content-Type",
+                "application/json"
+            )
             self.end_headers()
             self.wfile.write(b'{"ok":true}')
 
@@ -684,9 +842,13 @@ class handler(BaseHTTPRequestHandler):
             print("DADUGO ERROR:", repr(error))
 
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header(
+                "Content-Type",
+                "application/json"
+            )
             self.end_headers()
             self.wfile.write(b'{"ok":false}')
 
     def log_message(self, format, *args):
         return
+        
