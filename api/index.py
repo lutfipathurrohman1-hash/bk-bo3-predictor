@@ -2,20 +2,24 @@
 import os
 import re
 import json
+import time
 import math
 import zlib
 import base64
 import urllib.request
-import urllib.error
+from datetime import datetime, timezone, timedelta
 from collections import Counter
 from http.server import BaseHTTPRequestHandler
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-MARKER = "DADUGO_V11000_DATA:"
+VERSION = "V12000"
+MARKER = "DADUGO_V12000_DATA:"
 MAX_HISTORY = 20
 MIN_HISTORY = 8
+TIME_LIMIT = 180
+WITA = timezone(timedelta(hours=8))
 
 GAME_RE = re.compile(
     r"^\s*GAME\s*(\d+)\s*[:：\-]\s*([BK])\b",
@@ -27,29 +31,29 @@ MARKER_RE = re.compile(
 )
 
 
-# ---------------------------------------------------------
-# TELEGRAM
-# ---------------------------------------------------------
+# =========================================================
+# TELEGRAM API
+# =========================================================
 
-def telegram_request(method, payload):
+def telegram(method, payload):
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN belum diatur.")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    body = json.dumps(payload).encode("utf-8")
+    data = json.dumps(payload).encode("utf-8")
 
-    req = urllib.request.Request(
+    request = urllib.request.Request(
         url,
-        data=body,
+        data=data,
         headers={"Content-Type": "application/json"},
         method="POST"
     )
 
-    with urllib.request.urlopen(req, timeout=20) as response:
+    with urllib.request.urlopen(request, timeout=20) as response:
         result = json.loads(response.read().decode("utf-8"))
 
     if not result.get("ok"):
-        raise RuntimeError("Telegram API menolak permintaan.")
+        raise RuntimeError("Telegram API error.")
 
     return result
 
@@ -71,16 +75,35 @@ def send_message(chat_id, text, reply_to=None, force_reply=False):
             "input_field_placeholder": "Kirim angka dadu 2 atau 3 digit"
         }
 
-    telegram_request("sendMessage", payload)
+    telegram("sendMessage", payload)
 
 
-# ---------------------------------------------------------
-# HISTORY ENCODING
-# ---------------------------------------------------------
+# =========================================================
+# TIME
+# =========================================================
 
-def encode_history(games):
+def now_wita():
+    return datetime.now(WITA)
+
+
+def format_time(timestamp):
+    dt = datetime.fromtimestamp(timestamp, WITA)
+    return dt.strftime("%H:%M:%S WITA")
+
+
+# =========================================================
+# HISTORY DATA
+# =========================================================
+
+def encode_payload(games, created_at):
+    payload = {
+        "games": games,
+        "created_at": created_at,
+        "version": VERSION
+    }
+
     raw = json.dumps(
-        games,
+        payload,
         separators=(",", ":")
     ).encode("utf-8")
 
@@ -91,25 +114,28 @@ def encode_history(games):
     ).decode("ascii")
 
 
-def decode_history(text):
-    if not text:
-        return None
+def decode_payload(text):
+    match = MARKER_RE.search(text or "")
 
-    match = MARKER_RE.search(text)
     if not match:
         return None
 
     try:
-        compressed = base64.urlsafe_b64decode(
-            match.group(1).encode("ascii")
-        )
+        encoded = match.group(1)
+        compressed = base64.urlsafe_b64decode(encoded)
         raw = zlib.decompress(compressed)
-        games = json.loads(raw.decode("utf-8"))
+        payload = json.loads(raw.decode("utf-8"))
+
+        games = payload.get("games")
+        created_at = float(payload.get("created_at"))
 
         if not isinstance(games, list):
             return None
 
-        if not 1 <= len(games) <= MAX_HISTORY:
+        if not MIN_HISTORY <= len(games) <= MAX_HISTORY:
+            return None
+
+        if not isinstance(created_at, (int, float)):
             return None
 
         clean = []
@@ -125,15 +151,17 @@ def decode_history(text):
                     str(game[1]).upper()
                 ])
 
-        return clean if clean else None
+        if len(clean) < MIN_HISTORY:
+            return None
+
+        return {
+            "games": clean,
+            "created_at": created_at
+        }
 
     except Exception:
         return None
 
-
-# ---------------------------------------------------------
-# HISTORY PARSER
-# ---------------------------------------------------------
 
 def parse_history(text):
     games = []
@@ -141,62 +169,52 @@ def parse_history(text):
     for line in text.splitlines():
         match = GAME_RE.match(line)
 
-        if not match:
-            continue
+        if match:
+            game_id = match.group(1)
+            result = match.group(2).upper()
+            games.append([game_id, result])
 
-        game_id = match.group(1)
-        result = match.group(2).upper()
-
-        games.append([game_id, result])
-
-    # Hilangkan duplikat berdasarkan ID game.
+    # Buang ID duplikat, pertahankan kemunculan terakhir.
     unique = {}
+
     for game_id, result in games:
         unique[game_id] = result
 
-    games = [
-        [game_id, result]
-        for game_id, result in unique.items()
+    result = [
+        [game_id, outcome]
+        for game_id, outcome in unique.items()
     ]
 
-    # Ambil maksimal 20 game paling baru sesuai urutan pesan.
-    return games[-MAX_HISTORY:]
+    return result[-MAX_HISTORY:]
 
 
 def to_binary(games):
-    return [1 if result == "B" else 0 for _, result in games]
+    return [
+        1 if result == "B" else 0
+        for _, result in games
+    ]
 
 
-def color(value):
-    return "B" if value >= 0.5 else "K"
-
-
-def opposite(value):
-    return 0 if value == 1 else 1
-
-
-# ---------------------------------------------------------
-# STATISTICAL HELPERS
-# ---------------------------------------------------------
+# =========================================================
+# STATISTICS
+# =========================================================
 
 def clamp(value, low=0.0, high=1.0):
     return max(low, min(high, value))
 
 
-def smoothed_probability(values, prior=0.5, strength=2.0):
+def smooth(values, strength=3.0):
     if not values:
-        return prior
-
-    total = sum(values)
+        return 0.5
 
     return (
-        total + prior * strength
+        sum(values) + 0.5 * strength
     ) / (
         len(values) + strength
     )
 
 
-def current_streak(seq):
+def streak_info(seq):
     if not seq:
         return None, 0
 
@@ -211,7 +229,7 @@ def current_streak(seq):
     return last, count
 
 
-def binary_entropy(seq):
+def entropy(seq):
     if not seq:
         return 0.0
 
@@ -230,35 +248,18 @@ def autocorrelation(seq, lag):
     if len(seq) <= lag + 2:
         return None
 
-    left = seq[:-lag]
-    right = seq[lag:]
-
     mean = sum(seq) / len(seq)
-
-    numerator = sum(
-        (a - mean) * (b - mean)
-        for a, b in zip(left, right)
-    )
-
-    denominator = sum(
-        (x - mean) ** 2
-        for x in seq
-    )
+    denominator = sum((x - mean) ** 2 for x in seq)
 
     if denominator == 0:
         return 0.0
 
-    return numerator / denominator
-
-
-def run_count(seq):
-    if not seq:
-        return 0
-
-    return 1 + sum(
-        seq[i] != seq[i - 1]
-        for i in range(1, len(seq))
+    numerator = sum(
+        (seq[i] - mean) * (seq[i - lag] - mean)
+        for i in range(lag, len(seq))
     )
+
+    return numerator / denominator
 
 
 def repeated_patterns(seq, size):
@@ -267,29 +268,29 @@ def repeated_patterns(seq, size):
         for i in range(len(seq) - size + 1)
     )
 
-    return counts
+    return sum(1 for count in counts.values() if count >= 2)
 
 
-# ---------------------------------------------------------
-# PREDICTION COMPONENTS
-# ---------------------------------------------------------
+# =========================================================
+# AI PATTERN COMPONENTS
+# =========================================================
 
-def component_recent(seq, window):
+def recent_model(seq, window):
     values = seq[-window:]
 
     if len(values) < 3:
         return 0.5, 0
 
-    raw = smoothed_probability(values, 0.5, 4.0)
-    reliability = len(values) / (len(values) + 5.0)
+    probability = smooth(values, 4)
+    reliability = len(values) / (len(values) + 5)
 
     return (
-        0.5 + (raw - 0.5) * reliability,
+        0.5 + (probability - 0.5) * reliability,
         len(values)
     )
 
 
-def component_markov(seq, order):
+def markov_model(seq, order):
     if len(seq) <= order:
         return 0.5, 0
 
@@ -297,24 +298,22 @@ def component_markov(seq, order):
     following = []
 
     for i in range(order, len(seq)):
-        previous = tuple(seq[i - order:i])
-
-        if previous == context:
+        if tuple(seq[i - order:i]) == context:
             following.append(seq[i])
 
     if not following:
         return 0.5, 0
 
-    raw = smoothed_probability(following, 0.5, 3.0)
-    reliability = len(following) / (len(following) + 4.0)
+    probability = smooth(following, 4)
+    reliability = len(following) / (len(following) + 4)
 
     return (
-        0.5 + (raw - 0.5) * reliability,
+        0.5 + (probability - 0.5) * reliability,
         len(following)
     )
 
 
-def component_pattern_dna(seq, size):
+def dna_model(seq, size):
     if len(seq) <= size:
         return 0.5, 0
 
@@ -328,392 +327,329 @@ def component_pattern_dna(seq, size):
     if len(following) < 2:
         return 0.5, len(following)
 
-    raw = smoothed_probability(following, 0.5, 4.0)
-    reliability = len(following) / (len(following) + 5.0)
+    probability = smooth(following, 5)
+    reliability = len(following) / (len(following) + 5)
 
     return (
-        0.5 + (raw - 0.5) * reliability,
+        0.5 + (probability - 0.5) * reliability,
         len(following)
     )
 
 
-def component_streak(seq):
-    last, length = current_streak(seq)
+def streak_model(seq):
+    last, length = streak_info(seq)
 
     if last is None:
         return 0.5, 0
 
     following = []
 
-    # Cari streak historis dengan warna dan panjang yang sama.
     for i in range(1, len(seq)):
-        previous_color = seq[i - 1]
+        if seq[i - 1] != last:
+            continue
 
-        run_length = 1
+        run = 1
         j = i - 2
 
-        while j >= 0 and seq[j] == previous_color:
-            run_length += 1
+        while j >= 0 and seq[j] == last:
+            run += 1
             j -= 1
 
-        if previous_color == last and run_length == length:
+        if run == length:
             following.append(seq[i])
 
     if len(following) < 2:
         return 0.5, len(following)
 
-    raw = smoothed_probability(following, 0.5, 4.0)
-    reliability = len(following) / (len(following) + 5.0)
+    probability = smooth(following, 4)
+    reliability = len(following) / (len(following) + 5)
 
     return (
-        0.5 + (raw - 0.5) * reliability,
+        0.5 + (probability - 0.5) * reliability,
         len(following)
     )
 
 
-def component_period(seq):
+def period_model(seq):
     candidates = []
 
     for lag in range(2, min(9, len(seq) - 2)):
-        matches = 0
-        total = 0
+        matches = sum(
+            seq[i] == seq[i - lag]
+            for i in range(lag, len(seq))
+        )
 
-        for i in range(lag, len(seq)):
-            total += 1
-            if seq[i] == seq[i - lag]:
-                matches += 1
+        total = len(seq) - lag
 
         if total >= 5:
-            rate = matches / total
-            candidates.append((rate, lag, total))
+            candidates.append((matches / total, lag, total))
 
     if not candidates:
         return 0.5, 0, None
 
-    rate, best_lag, support = max(candidates)
+    rate, lag, support = max(candidates)
 
-    # Jangan gunakan periode yang kecocokannya lemah.
     if rate < 0.70:
-        return 0.5, support, best_lag
+        return 0.5, support, lag
 
-    predicted = seq[-best_lag]
-    strength = min(0.35, (rate - 0.5) * 0.7)
+    predicted = seq[-lag]
+    strength = min(0.25, (rate - 0.5) * 0.5)
 
     probability = (
-        0.5 + strength
-        if predicted == 1
+        0.5 + strength if predicted == 1
         else 0.5 - strength
     )
 
-    return probability, support, best_lag
+    return probability, support, lag
 
 
-def predict_probability(seq):
-    components = []
+# =========================================================
+# ENSEMBLE PREDICTION
+# =========================================================
 
-    definitions = [
-        ("Recent 5", component_recent(seq, 5), 0.18),
-        ("Recent 10", component_recent(seq, 10), 0.12),
-        ("Markov 1", component_markov(seq, 1), 0.16),
-        ("Markov 2", component_markov(seq, 2), 0.14),
-        ("Markov 3", component_markov(seq, 3), 0.10),
-        ("DNA 3", component_pattern_dna(seq, 3), 0.10),
-        ("DNA 4", component_pattern_dna(seq, 4), 0.08),
-        ("Streak", component_streak(seq), 0.07),
+def predict(seq):
+    models = [
+        ("Recent 5", recent_model(seq, 5), 0.18),
+        ("Recent 10", recent_model(seq, 10), 0.12),
+        ("Markov 1", markov_model(seq, 1), 0.16),
+        ("Markov 2", markov_model(seq, 2), 0.13),
+        ("Markov 3", markov_model(seq, 3), 0.09),
+        ("DNA 3", dna_model(seq, 3), 0.10),
+        ("DNA 4", dna_model(seq, 4), 0.08),
+        ("Streak", streak_model(seq), 0.07)
     ]
 
     total_weight = 0.0
-    weighted_probability = 0.0
+    total_score = 0.0
+    active = []
 
-    for name, (probability, support), weight in definitions:
-        # Komponen tanpa bukti tidak diberi pengaruh.
+    for name, (probability, support), weight in models:
         if support <= 0:
             continue
 
-        effective_weight = weight * min(
-            1.0,
-            support / 3.0
-        )
+        adjusted_weight = weight * min(1.0, support / 3.0)
 
-        total_weight += effective_weight
-        weighted_probability += (
-            probability * effective_weight
-        )
+        total_weight += adjusted_weight
+        total_score += probability * adjusted_weight
 
-        components.append({
-            "name": name,
-            "probability": probability,
-            "support": support
-        })
+        active.append((name, probability, support))
 
-    period_probability, period_support, period_lag = (
-        component_period(seq)
-    )
+    period_probability, period_support, period_lag = period_model(seq)
 
     if period_support >= 5 and period_probability != 0.5:
-        effective_weight = 0.05
-        total_weight += effective_weight
-        weighted_probability += (
-            period_probability * effective_weight
-        )
+        weight = 0.05
+        total_weight += weight
+        total_score += period_probability * weight
 
-        components.append({
-            "name": "Period",
-            "probability": period_probability,
-            "support": period_support
-        })
+        active.append((
+            "Period",
+            period_probability,
+            period_support
+        ))
 
     if total_weight <= 0:
-        return 0.5, components, period_lag
+        probability = 0.5
+    else:
+        probability = total_score / total_weight
 
-    probability = weighted_probability / total_weight
-
-    # Shrink hasil ke netral karena sampel hanya 20 history.
+    # Kurangi keyakinan karena sampel pendek.
     sample_factor = min(1.0, len(seq) / 25.0)
+
     probability = 0.5 + (
         probability - 0.5
     ) * sample_factor
 
-    return clamp(probability), components, period_lag
+    return clamp(probability), active, period_lag
 
 
-# ---------------------------------------------------------
-# WALK-FORWARD BACKTEST
-# ---------------------------------------------------------
+# =========================================================
+# WALK-FORWARD TEST
+# =========================================================
 
-def brier_score(predictions):
+def brier(predictions):
     if not predictions:
         return None
 
     return sum(
-        (probability - actual) ** 2
-        for probability, actual in predictions
+        (p - actual) ** 2
+        for p, actual in predictions
     ) / len(predictions)
 
 
-def walk_forward_test(seq):
-    model_results = []
-    last_results = []
-    inverse_results = []
-    majority_results = []
-    neutral_results = []
+def backtest(seq):
+    model = []
+    follow_last = []
+    reverse_last = []
+    majority = []
+    neutral = []
 
     start = max(8, len(seq) // 2)
 
-    for index in range(start, len(seq)):
-        train = seq[:index]
-        actual = seq[index]
+    for i in range(start, len(seq)):
+        train = seq[:i]
+        actual = seq[i]
 
-        model_probability, _, _ = predict_probability(train)
+        probability, _, _ = predict(train)
 
-        last_probability = (
-            0.75 if train[-1] == 1 else 0.25
-        )
+        last_p = 0.75 if train[-1] else 0.25
+        reverse_p = 0.75 if not train[-1] else 0.25
 
-        inverse_probability = (
-            0.75 if train[-1] == 0 else 0.25
-        )
+        rate = sum(train) / len(train)
 
-        majority = (
-            sum(train) / len(train)
-        )
+        if rate > 0.5:
+            majority_p = 0.75
+        elif rate < 0.5:
+            majority_p = 0.25
+        else:
+            majority_p = 0.5
 
-        majority_probability = (
-            0.75 if majority > 0.5
-            else 0.25 if majority < 0.5
-            else 0.5
-        )
-
-        model_results.append((model_probability, actual))
-        last_results.append((last_probability, actual))
-        inverse_results.append((inverse_probability, actual))
-        majority_results.append((majority_probability, actual))
-        neutral_results.append((0.5, actual))
+        model.append((probability, actual))
+        follow_last.append((last_p, actual))
+        reverse_last.append((reverse_p, actual))
+        majority.append((majority_p, actual))
+        neutral.append((0.5, actual))
 
     return {
-        "count": len(model_results),
-        "model": brier_score(model_results),
-        "last": brier_score(last_results),
-        "inverse": brier_score(inverse_results),
-        "majority": brier_score(majority_results),
-        "neutral": brier_score(neutral_results)
+        "count": len(model),
+        "model": brier(model),
+        "last": brier(follow_last),
+        "reverse": brier(reverse_last),
+        "majority": brier(majority),
+        "neutral": brier(neutral)
     }
 
 
-# ---------------------------------------------------------
-# DICE ANALYSIS
-# ---------------------------------------------------------
+# =========================================================
+# DICE
+# =========================================================
 
-def analyze_dice(dice_text):
-    if not re.fullmatch(r"\d{2,3}", dice_text or ""):
+def dice_analysis(raw):
+    if not re.fullmatch(r"\d{2,3}", raw or ""):
         return None
 
-    digits = [int(char) for char in dice_text]
-
-    digit_counts = Counter(digits)
-
-    pairs = [
-        dice_text[i:i + 2]
-        for i in range(len(dice_text) - 1)
-    ]
+    digits = [int(x) for x in raw]
 
     return {
-        "raw": dice_text,
+        "raw": raw,
         "digits": digits,
         "sum": sum(digits),
-        "counts": digit_counts,
-        "pairs": pairs
+        "counts": Counter(digits),
+        "pairs": [
+            raw[i:i + 2]
+            for i in range(len(raw) - 1)
+        ]
     }
 
 
-# ---------------------------------------------------------
-# FULL REPORT
-# ---------------------------------------------------------
+# =========================================================
+# REPORT
+# =========================================================
 
-def analyze(games, dice_text):
+def analyze(games, dice_text, created_at, received_at):
     seq = to_binary(games)
+
+    probability, active_models, period_lag = predict(seq)
+    tests = backtest(seq)
+
+    last, streak = streak_info(seq)
 
     b_count = sum(seq)
     k_count = len(seq) - b_count
 
-    recent5 = seq[-5:]
-    recent10 = seq[-10:]
-
-    streak_color, streak_length = current_streak(seq)
-
-    entropy = binary_entropy(seq)
-    runs = run_count(seq)
-
-    ac1 = autocorrelation(seq, 1)
-    ac2 = autocorrelation(seq, 2)
-    ac3 = autocorrelation(seq, 3)
-
-    probability, components, period_lag = (
-        predict_probability(seq)
-    )
-
-    test = walk_forward_test(seq)
-
-    baselines = [
-        value for key, value in test.items()
-        if key in ("last", "inverse", "majority", "neutral")
-        and value is not None
-    ]
-
-    best_baseline = min(baselines) if baselines else None
-
-    enough_test = test["count"] >= 6
-
-    has_edge = (
-        enough_test
-        and test["model"] is not None
-        and best_baseline is not None
-        and test["model"] < best_baseline - 0.01
-        and abs(probability - 0.5) >= 0.06
-    )
-
-    if not has_edge:
-        prediction = "NETRAL"
-        decision = (
-            "Belum ada bukti backtest yang cukup "
-            "untuk mengungguli strategi dasar."
-        )
-    elif probability >= 0.56:
+    # Selalu keluarkan arah B/K jika history valid.
+    # Jika skornya tepat netral, gunakan pemecah seri
+    # yang transparan, bukan klaim keunggulan statistik.
+    if probability > 0.5:
         prediction = "B"
-        decision = "Model memiliki keunggulan historis terbatas."
-    elif probability <= 0.44:
+    elif probability < 0.5:
         prediction = "K"
-        decision = "Model memiliki keunggulan historis terbatas."
     else:
-        prediction = "NETRAL"
-        decision = "Skor model terlalu dekat dengan netral."
+        prediction = "K" if seq[-1] == 1 else "B"
 
-    pattern_counts = {}
-    for size in range(2, 6):
-        counts = repeated_patterns(seq, size)
-        repeated = [
-            (pattern, count)
-            for pattern, count in counts.items()
-            if count >= 2
-        ]
-        pattern_counts[size] = len(repeated)
+    signal_strength = abs(probability - 0.5) * 200
 
-    dice = analyze_dice(dice_text)
+    dice = dice_analysis(dice_text)
+
+    current_time = format_time(received_at)
+    history_time = format_time(created_at)
+    elapsed = max(0, int(received_at - created_at))
 
     lines = [
-        "🧠 DADUGO V11000 AI ANALYZER",
+        f"🧠 DADUGO {VERSION}",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"History dianalisis: {len(games)} game",
-        f"Urutan: {' '.join('B' if x else 'K' for x in seq)}",
-        "",
-        "📊 ANALISIS 20 HISTORY",
+        "📊 ANALISIS SELURUH HISTORY",
+        f"Jumlah game: {len(games)}",
         f"Besar: {b_count} | Kecil: {k_count}",
-        f"5 terbaru: {' '.join('B' if x else 'K' for x in recent5)}",
-        f"10 terbaru: {' '.join('B' if x else 'K' for x in recent10)}",
-        f"Streak sekarang: {color(streak_color) if streak_color is not None else '-'} x{streak_length}",
-        f"Entropy: {entropy:.3f}",
-        f"Pergantian run: {runs}",
+        f"Urutan: {' '.join('B' if x else 'K' for x in seq)}",
+        f"5 terbaru: {' '.join('B' if x else 'K' for x in seq[-5:])}",
+        f"10 terbaru: {' '.join('B' if x else 'K' for x in seq[-10:])}",
+        f"Streak terakhir: {'B' if last else 'K'} x{streak}",
         "",
-        "🔬 ANALISIS POLA",
-        f"Markov/DNA aktif: {len(components)} komponen",
-        f"Pola berulang ukuran 2: {pattern_counts[2]}",
-        f"Pola berulang ukuran 3: {pattern_counts[3]}",
-        f"Pola berulang ukuran 4: {pattern_counts[4]}",
-        f"Pola berulang ukuran 5: {pattern_counts[5]}",
-        f"Autokorelasi lag 1: {ac1:.3f}" if ac1 is not None else "Autokorelasi lag 1: data kurang",
-        f"Autokorelasi lag 2: {ac2:.3f}" if ac2 is not None else "Autokorelasi lag 2: data kurang",
-        f"Autokorelasi lag 3: {ac3:.3f}" if ac3 is not None else "Autokorelasi lag 3: data kurang",
+        "🔬 AI PATTERN ANALYZER",
+        f"Model aktif: {len(active_models)}",
+        f"DNA pola 2: {repeated_patterns(seq, 2)}",
+        f"DNA pola 3: {repeated_patterns(seq, 3)}",
+        f"DNA pola 4: {repeated_patterns(seq, 4)}",
+        f"DNA pola 5: {repeated_patterns(seq, 5)}",
+        f"Entropy: {entropy(seq):.3f}",
+        f"Autokorelasi lag 1: {autocorrelation(seq, 1):.3f}" if autocorrelation(seq, 1) is not None else "Autokorelasi lag 1: data kurang",
+        f"Autokorelasi lag 2: {autocorrelation(seq, 2):.3f}" if autocorrelation(seq, 2) is not None else "Autokorelasi lag 2: data kurang",
         f"Periode kandidat: {period_lag if period_lag else 'belum terdeteksi'}",
         "",
         "🧪 WALK-FORWARD TEST",
-        f"Jumlah pengujian: {test['count']}",
-        f"Model Brier: {test['model']:.4f}" if test["model"] is not None else "Model Brier: -",
-        f"Ikuti hasil terakhir: {test['last']:.4f}" if test["last"] is not None else "Ikuti hasil terakhir: -",
-        f"Balik hasil terakhir: {test['inverse']:.4f}" if test["inverse"] is not None else "Balik hasil terakhir: -",
-        f"Mayoritas: {test['majority']:.4f}" if test["majority"] is not None else "Mayoritas: -",
-        f"Netral 50:50: {test['neutral']:.4f}" if test["neutral"] is not None else "Netral 50:50: -",
+        f"Jumlah tes: {tests['count']}",
+        f"Model: {tests['model']:.4f}" if tests["model"] is not None else "Model: -",
+        f"Ikuti terakhir: {tests['last']:.4f}" if tests["last"] is not None else "Ikuti terakhir: -",
+        f"Kebalikan terakhir: {tests['reverse']:.4f}" if tests["reverse"] is not None else "Kebalikan terakhir: -",
+        f"Mayoritas: {tests['majority']:.4f}" if tests["majority"] is not None else "Mayoritas: -",
+        f"Netral 50:50: {tests['neutral']:.4f}" if tests["neutral"] is not None else "Netral 50:50: -",
         "",
-        "🎲 ANALISIS DADU"
+        "🎲 ANALISIS ANGKA DADU"
     ]
 
     if dice:
-        counts_text = ", ".join(
+        counts = ", ".join(
             f"{digit}:{count}"
             for digit, count in sorted(dice["counts"].items())
         )
 
         lines.extend([
-            f"Angka mentah: {dice['raw']}",
+            f"Angka: {dice['raw']}",
             f"Digit: {' '.join(map(str, dice['digits']))}",
             f"Jumlah digit: {dice['sum']}",
-            f"Frekuensi digit: {counts_text}",
-            f"Pasangan digit: {', '.join(dice['pairs'])}"
+            f"Frekuensi: {counts}",
+            f"Pasangan: {', '.join(dice['pairs'])}"
         ])
     else:
-        lines.append("Data dadu tidak valid.")
+        lines.append("Angka dadu tidak valid.")
 
     lines.extend([
         "",
-        "⏰ ANALISIS JAM",
-        "Timestamp tiap GAME tidak tersedia.",
-        "Siklus jam belum bisa diuji secara valid.",
+        "⏰ ANALISIS WAKTU SESI",
+        f"History diterima: {history_time}",
+        f"Angka dadu diterima: {current_time}",
+        f"Jarak waktu: {elapsed} detik",
+        "Batas pengiriman: 180 detik",
         "",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"🎯 HASIL: {prediction}",
-        f"Skor model: {probability * 100:.1f}/100",
-        decision,
+        f"🎯 ARAH PREDIKSI: {prediction}",
+        f"Skor arah model: {signal_strength:.1f}/100",
+        f"Skor mentah B: {probability * 100:.1f}%",
+        f"Skor mentah K: {(1 - probability) * 100:.1f}%",
         "",
-        "Catatan: skor model bukan peluang menang.",
-        "Analisis dadu belum menjadi prediktor B/K karena belum ada pasangan data dadu dan hasil historis.",
-        "Hasil dadu/RNG bisa tetap acak."
+        "Skor bukan peluang menang yang terjamin.",
+        "Prediksi selalu ditampilkan untuk history valid, tetapi kekuatan sinyal bisa lemah.",
+        "Data dadu belum membuktikan hubungan dengan hasil B/K.",
+        "Waktu sesi bukan pola jam setiap GAME.",
+        "RNG bisa tetap acak."
     ])
 
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------
-# TELEGRAM UPDATE HANDLER
-# ---------------------------------------------------------
+# =========================================================
+# UPDATE HANDLER
+# =========================================================
 
 def process_update(update):
     message = update.get("message") or update.get("edited_message")
@@ -721,73 +657,96 @@ def process_update(update):
     if not message:
         return
 
-    chat = message.get("chat", {})
-    chat_id = chat.get("id")
+    chat_id = message.get("chat", {}).get("id")
 
     if not chat_id:
         return
 
     text = (message.get("text") or "").strip()
-    message_id = message.get("message_id")
 
     if not text:
         return
 
+    message_id = message.get("message_id")
+
     if text.startswith("/start"):
         send_message(
             chat_id,
-            "🎲 DADUGO V11000 aktif.\n\n"
-            "Kirim maksimal 20 history dengan format:\n"
+            f"🎲 DADUGO {VERSION} AKTIF\n\n"
+            "Kirim 8 sampai 20 history.\n"
+            "Format contoh:\n"
             "GAME 487 : B 2-0 3.00\n"
             "GAME 486 : K 1-2 2.00\n\n"
-            "Setelah itu bot akan meminta angka dadu 2 atau 3 digit.\n"
-            "Balas langsung pesan permintaan angka dadu tersebut."
+            "Setelah itu balas pesan bot dengan angka dadu 2 atau 3 digit.\n"
+            "Batas waktu: 3 menit sejak history diterima."
         )
         return
 
-    # Tahap kedua: angka dadu harus berupa balasan ke pesan prompt.
+    # Tahap kedua: angka dadu sebagai Reply.
     reply = message.get("reply_to_message")
 
     if reply:
-        reply_text = reply.get("text") or ""
-        games = decode_history(reply_text)
+        payload = decode_payload(reply.get("text", ""))
 
-        if games:
+        if payload:
+            received_at = time.time()
+            created_at = payload["created_at"]
+            elapsed = received_at - created_at
+
+            if elapsed > TIME_LIMIT:
+                send_message(
+                    chat_id,
+                    "⌛ WAKTU HABIS!\n\n"
+                    "Batas 3 menit sejak history diterima sudah lewat.\n"
+                    "Kirim ulang 20 history terbaru untuk memulai sesi baru."
+                )
+                return
+
             if not re.fullmatch(r"\d{2,3}", text):
                 send_message(
                     chat_id,
-                    "⚠️ Angka dadu harus 2 atau 3 digit angka.\n"
+                    "⚠️ Angka dadu harus 2 atau 3 digit.\n"
                     "Contoh: 26 atau 253.\n"
                     "Balas kembali pesan permintaan angka dadu."
                 )
                 return
 
-            report = analyze(games, text)
+            report = analyze(
+                payload["games"],
+                text,
+                created_at,
+                received_at
+            )
+
             send_message(chat_id, report)
             return
 
-    # Tahap pertama: terima history.
+    # Tahap pertama: baca history.
     games = parse_history(text)
 
     if len(games) < MIN_HISTORY:
         send_message(
             chat_id,
-            "⚠️ History belum valid atau jumlahnya kurang.\n\n"
-            "Kirim minimal 8 dan maksimal 20 baris dengan format:\n"
+            "⚠️ History belum valid.\n\n"
+            "Kirim minimal 8 dan maksimal 20 baris.\n"
+            "Contoh:\n"
             "GAME 487 : B 2-0 3.00\n"
             "GAME 486 : K 1-2 2.00\n\n"
-            "Huruf B/K harus ada di setiap baris."
+            "Pastikan setiap baris memiliki GAME dan huruf B/K."
         )
         return
 
-    marker = MARKER + encode_history(games)
+    created_at = time.time()
+    marker = MARKER + encode_payload(games, created_at)
 
     prompt = (
-        f"✅ {len(games)} history berhasil dibaca.\n"
-        "Saya akan menganalisis seluruh history tersebut.\n\n"
+        f"✅ {len(games)} HISTORY BERHASIL DIBACA\n\n"
+        "🧠 AI mulai menganalisis seluruh history.\n"
+        "⏰ Batas waktu pengiriman dadu: 3 MENIT.\n\n"
         "Sekarang kirim angka dadu terakhir (2 atau 3 digit).\n"
         "Contoh: 26 atau 253.\n\n"
-        "⚠️ Tekan Reply/Balas pada pesan ini saat mengirim angka.\n\n"
+        "⚠️ WAJIB tekan Reply/Balas pada pesan ini.\n"
+        "Jika lewat 180 detik, sesi akan kedaluwarsa.\n\n"
         f"{marker}"
     )
 
@@ -799,16 +758,17 @@ def process_update(update):
     )
 
 
-# ---------------------------------------------------------
-# VERCEL SERVERLESS HANDLER
-# ---------------------------------------------------------
+# =========================================================
+# VERCEL HANDLER
+# =========================================================
 
 class handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = json.dumps({
             "status": "Bot webhook aktif",
-            "version": "V11000"
+            "version": VERSION,
+            "time_limit_seconds": TIME_LIMIT
         }).encode("utf-8")
 
         self.send_response(200)
@@ -819,42 +779,8 @@ class handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if WEBHOOK_SECRET:
-            received_secret = self.headers.get(
+            secret = self.headers.get(
                 "X-Telegram-Bot-Api-Secret-Token", ""
             )
 
-            if received_secret != WEBHOOK_SECRET:
-                self.send_response(403)
-                self.end_headers()
-                return
-
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-
-            if length <= 0 or length > 1_000_000:
-                raise ValueError("Ukuran request tidak valid.")
-
-            raw = self.rfile.read(length)
-            update = json.loads(raw.decode("utf-8"))
-
-            process_update(update)
-
-            body = b'{"ok":true}'
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        except Exception:
-            body = b'{"ok":false}'
-
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    def log_message(self, format, *args):
-        return
+            if secret != WEBHOOK
