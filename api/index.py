@@ -1,132 +1,82 @@
+
 import os
 import re
 import json
+import math
 import zlib
 import base64
-import math
-import logging
 import urllib.request
+import urllib.error
 from collections import Counter
 from http.server import BaseHTTPRequestHandler
 
-# =========================================================
-# DADUGO V10000+++++
-# Symmetric Pattern Research Engine
-# =========================================================
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
-
-MARKER = "DADUGO_V10000_DATA:"
+MARKER = "DADUGO_V11000_DATA:"
+MAX_HISTORY = 20
+MIN_HISTORY = 8
 
 GAME_RE = re.compile(
-    r"^\s*GAME\s*(\d+)\s*:\s*([BK])\s+(\d+)\s*-\s*(\d+)(?:\s+.*)?$",
-    re.I
+    r"^\s*GAME\s*(\d+)\s*[:：\-]\s*([BK])\b",
+    re.IGNORECASE
 )
 
-logging.basicConfig(level=logging.INFO)
+MARKER_RE = re.compile(
+    re.escape(MARKER) + r"([A-Za-z0-9_\-=]+)"
+)
 
 
-# =========================================================
-# TELEGRAM API
-# =========================================================
+# ---------------------------------------------------------
+# TELEGRAM
+# ---------------------------------------------------------
 
-def tg(method, data):
+def telegram_request(method, payload):
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN belum diatur")
+        raise RuntimeError("BOT_TOKEN belum diatur.")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    body = json.dumps(payload).encode("utf-8")
 
     req = urllib.request.Request(
         url,
-        data=json.dumps(data).encode("utf-8"),
-        headers={"Content-Type": "application/json"}
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST"
     )
 
     with urllib.request.urlopen(req, timeout=20) as response:
         result = json.loads(response.read().decode("utf-8"))
 
     if not result.get("ok"):
-        raise RuntimeError("Telegram API gagal")
+        raise RuntimeError("Telegram API menolak permintaan.")
 
-    return result.get("result")
+    return result
 
 
-def send(chat, message, reply=None, force=False):
-    data = {
-        "chat_id": chat,
-        "text": message
+def send_message(chat_id, text, reply_to=None, force_reply=False):
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True
     }
 
-    if reply:
-        data["reply_to_message_id"] = reply
+    if reply_to:
+        payload["reply_to_message_id"] = reply_to
 
-    if force:
-        data["reply_markup"] = {
+    if force_reply:
+        payload["reply_markup"] = {
             "force_reply": True,
             "selective": True,
-            "input_field_placeholder": "Contoh: 253"
+            "input_field_placeholder": "Kirim angka dadu 2 atau 3 digit"
         }
 
-    return tg("sendMessage", data)
+    telegram_request("sendMessage", payload)
 
 
-# =========================================================
-# HISTORY PARSER
-# =========================================================
-
-def parse_history(raw_text):
-    games = []
-    ids = set()
-    errors = []
-
-    for line in raw_text.splitlines():
-        if not re.match(r"^\s*GAME\b", line, re.I):
-            continue
-
-        match = GAME_RE.fullmatch(line)
-
-        if not match:
-            errors.append(line.strip())
-            continue
-
-        game_id = int(match.group(1))
-        result = match.group(2).upper()
-
-        if game_id in ids:
-            return None, f"GAME {game_id} terduplikasi."
-
-        ids.add(game_id)
-
-        games.append({
-            "id": game_id,
-            "result": result
-        })
-
-    if errors:
-        return None, (
-            "Format GAME salah:\n" +
-            "\n".join(errors[:5])
-        )
-
-    if len(games) < 20:
-        return None, (
-            f"Hanya terbaca {len(games)} GAME. "
-            "Minimal 20 diperlukan."
-        )
-
-    games.sort(key=lambda item: item["id"])
-
-    for i in range(1, len(games)):
-        if games[i]["id"] <= games[i - 1]["id"]:
-            return None, "Urutan GAME tidak valid."
-
-    return games[-20:], None
-
-
-# =========================================================
-# TEMPORARY HISTORY ENCODING
-# =========================================================
+# ---------------------------------------------------------
+# HISTORY ENCODING
+# ---------------------------------------------------------
 
 def encode_history(games):
     raw = json.dumps(
@@ -141,966 +91,770 @@ def encode_history(games):
     ).decode("ascii")
 
 
-def decode_history(message):
-    if not message or MARKER not in message:
+def decode_history(text):
+    if not text:
+        return None
+
+    match = MARKER_RE.search(text)
+    if not match:
         return None
 
     try:
-        token = message.split(MARKER, 1)[1].split()[0]
-
         compressed = base64.urlsafe_b64decode(
-            token.encode("ascii")
+            match.group(1).encode("ascii")
         )
+        raw = zlib.decompress(compressed)
+        games = json.loads(raw.decode("utf-8"))
 
-        games = json.loads(
-            zlib.decompress(compressed).decode("utf-8")
-        )
-
-        if not isinstance(games, list) or len(games) != 20:
+        if not isinstance(games, list):
             return None
 
+        if not 1 <= len(games) <= MAX_HISTORY:
+            return None
+
+        clean = []
+
         for game in games:
-            if not isinstance(game, dict):
-                return None
+            if (
+                isinstance(game, list)
+                and len(game) == 2
+                and str(game[1]).upper() in ("B", "K")
+            ):
+                clean.append([
+                    str(game[0]),
+                    str(game[1]).upper()
+                ])
 
-            if game.get("result") not in ("B", "K"):
-                return None
-
-            if not isinstance(game.get("id"), int):
-                return None
-
-        return games
+        return clean if clean else None
 
     except Exception:
         return None
 
 
-# =========================================================
-# BASIC STATISTICS
-# =========================================================
+# ---------------------------------------------------------
+# HISTORY PARSER
+# ---------------------------------------------------------
 
-def mean(values):
-    return sum(values) / len(values) if values else 0.0
+def parse_history(text):
+    games = []
 
+    for line in text.splitlines():
+        match = GAME_RE.match(line)
 
-def entropy(sequence):
-    if not sequence:
-        return 0.0
-
-    counts = Counter(sequence)
-    total = len(sequence)
-
-    return -sum(
-        (count / total) * math.log2(count / total)
-        for count in counts.values()
-        if count
-    )
-
-
-def autocorrelation(sequence, lag=1):
-    values = [
-        1.0 if value == "B" else 0.0
-        for value in sequence
-    ]
-
-    if len(values) <= lag + 2:
-        return None
-
-    left = values[:-lag]
-    right = values[lag:]
-
-    ml = mean(left)
-    mr = mean(right)
-
-    numerator = sum(
-        (a - ml) * (b - mr)
-        for a, b in zip(left, right)
-    )
-
-    denominator = math.sqrt(
-        sum((x - ml) ** 2 for x in left) *
-        sum((x - mr) ** 2 for x in right)
-    )
-
-    if denominator == 0:
-        return None
-
-    return numerator / denominator
-
-
-# =========================================================
-# MARKOV CONTEXT ENGINE
-# =========================================================
-
-def context_model(sequence, order):
-    """
-    Mencari konteks terakhir yang pernah muncul.
-    Menghitung hasil setelah konteks tersebut.
-    Tidak menggunakan mayoritas total B/K.
-    """
-
-    if len(sequence) <= order:
-        return None, 0
-
-    context = tuple(sequence[-order:])
-    following = []
-
-    for index in range(len(sequence) - order):
-        observed = tuple(
-            sequence[index:index + order]
-        )
-
-        if observed == context:
-            following.append(sequence[index + order])
-
-    support = len(following)
-
-    if support == 0:
-        return None, 0
-
-    b_count = following.count("B")
-
-    # Bayesian smoothing dengan prior simetris 50/50.
-    raw_probability = (
-        b_count + 2
-    ) / (
-        support + 4
-    )
-
-    # Dukungan kecil otomatis ditarik mendekati 50/50.
-    reliability = support / (support + 4)
-
-    probability = (
-        0.5 +
-        (raw_probability - 0.5) * reliability
-    )
-
-    return probability, support
-
-
-def markov_lab(sequence):
-    output = []
-
-    for order in range(1, 6):
-        probability, support = context_model(
-            sequence,
-            order
-        )
-
-        output.append({
-            "order": order,
-            "probability": probability,
-            "support": support
-        })
-
-    return output
-
-
-# =========================================================
-# PATTERN DNA ENGINE
-# =========================================================
-
-def pattern_dna(sequence):
-    """
-    Mencari pola yang sama dan memeriksa hasil setelahnya.
-    Pola tanpa hasil lanjutan tidak dianggap sinyal.
-    """
-
-    results = []
-
-    for size in range(2, 7):
-        if len(sequence) <= size:
+        if not match:
             continue
 
-        current = tuple(sequence[-size:])
-        following = []
+        game_id = match.group(1)
+        result = match.group(2).upper()
 
-        for index in range(len(sequence) - size):
-            found = tuple(
-                sequence[index:index + size]
-            )
+        games.append([game_id, result])
 
-            if found == current:
-                following.append(
-                    sequence[index + size]
-                )
+    # Hilangkan duplikat berdasarkan ID game.
+    unique = {}
+    for game_id, result in games:
+        unique[game_id] = result
 
-        if following:
-            results.append({
-                "pattern": "".join(current),
-                "support": len(following),
-                "b": following.count("B"),
-                "k": following.count("K")
-            })
+    games = [
+        [game_id, result]
+        for game_id, result in unique.items()
+    ]
 
-    return results
+    # Ambil maksimal 20 game paling baru sesuai urutan pesan.
+    return games[-MAX_HISTORY:]
 
 
-# =========================================================
-# STREAK ANALYSIS
-# =========================================================
+def to_binary(games):
+    return [1 if result == "B" else 0 for _, result in games]
 
-def streak_info(sequence):
-    if not sequence:
-        return "-", 0
 
-    last = sequence[-1]
+def color(value):
+    return "B" if value >= 0.5 else "K"
+
+
+def opposite(value):
+    return 0 if value == 1 else 1
+
+
+# ---------------------------------------------------------
+# STATISTICAL HELPERS
+# ---------------------------------------------------------
+
+def clamp(value, low=0.0, high=1.0):
+    return max(low, min(high, value))
+
+
+def smoothed_probability(values, prior=0.5, strength=2.0):
+    if not values:
+        return prior
+
+    total = sum(values)
+
+    return (
+        total + prior * strength
+    ) / (
+        len(values) + strength
+    )
+
+
+def current_streak(seq):
+    if not seq:
+        return None, 0
+
+    last = seq[-1]
     count = 0
 
-    for value in reversed(sequence):
+    for value in reversed(seq):
         if value != last:
             break
-
         count += 1
 
     return last, count
 
 
-def streak_followup(sequence):
-    """
-    Mengamati hasil setelah streak dengan panjang sama
-    atau lebih panjang pada data sebelumnya.
-    """
+def binary_entropy(seq):
+    if not seq:
+        return 0.0
 
-    last, length = streak_info(sequence)
+    p = sum(seq) / len(seq)
+
+    if p <= 0 or p >= 1:
+        return 0.0
+
+    return -(
+        p * math.log2(p)
+        + (1 - p) * math.log2(1 - p)
+    )
+
+
+def autocorrelation(seq, lag):
+    if len(seq) <= lag + 2:
+        return None
+
+    left = seq[:-lag]
+    right = seq[lag:]
+
+    mean = sum(seq) / len(seq)
+
+    numerator = sum(
+        (a - mean) * (b - mean)
+        for a, b in zip(left, right)
+    )
+
+    denominator = sum(
+        (x - mean) ** 2
+        for x in seq
+    )
+
+    if denominator == 0:
+        return 0.0
+
+    return numerator / denominator
+
+
+def run_count(seq):
+    if not seq:
+        return 0
+
+    return 1 + sum(
+        seq[i] != seq[i - 1]
+        for i in range(1, len(seq))
+    )
+
+
+def repeated_patterns(seq, size):
+    counts = Counter(
+        tuple(seq[i:i + size])
+        for i in range(len(seq) - size + 1)
+    )
+
+    return counts
+
+
+# ---------------------------------------------------------
+# PREDICTION COMPONENTS
+# ---------------------------------------------------------
+
+def component_recent(seq, window):
+    values = seq[-window:]
+
+    if len(values) < 3:
+        return 0.5, 0
+
+    raw = smoothed_probability(values, 0.5, 4.0)
+    reliability = len(values) / (len(values) + 5.0)
+
+    return (
+        0.5 + (raw - 0.5) * reliability,
+        len(values)
+    )
+
+
+def component_markov(seq, order):
+    if len(seq) <= order:
+        return 0.5, 0
+
+    context = tuple(seq[-order:])
     following = []
 
-    for index in range(len(sequence) - length):
-        segment = sequence[index:index + length]
+    for i in range(order, len(seq)):
+        previous = tuple(seq[i - order:i])
 
-        if len(set(segment)) != 1:
-            continue
-
-        if segment[0] != last:
-            continue
-
-        # Hanya ambil streak yang benar-benar dimulai.
-        if index > 0 and sequence[index - 1] == last:
-            continue
-
-        following.append(sequence[index + length])
+        if previous == context:
+            following.append(seq[i])
 
     if not following:
-        return None, 0
+        return 0.5, 0
 
-    b = following.count("B")
-    n = len(following)
+    raw = smoothed_probability(following, 0.5, 3.0)
+    reliability = len(following) / (len(following) + 4.0)
 
-    probability = (b + 2) / (n + 4)
-
-    return probability, n
-
-
-# =========================================================
-# REGIME & RNG DIAGNOSTICS
-# =========================================================
-
-def change_point(sequence):
-    if len(sequence) < 12:
-        return None
-
-    first = sequence[:10]
-    recent = sequence[10:]
-
-    p1 = first.count("B") / len(first)
-    p2 = recent.count("B") / len(recent)
-
-    difference = p2 - p1
-
-    if abs(difference) >= 0.30:
-        return difference
-
-    return None
-
-
-def run_statistics(sequence):
-    if not sequence:
-        return {
-            "runs": 0,
-            "longest": 0,
-            "switches": 0
-        }
-
-    runs = 1
-    longest = 1
-    current = 1
-
-    for index in range(1, len(sequence)):
-        if sequence[index] == sequence[index - 1]:
-            current += 1
-        else:
-            runs += 1
-            current = 1
-
-        longest = max(longest, current)
-
-    return {
-        "runs": runs,
-        "longest": longest,
-        "switches": runs - 1
-    }
-
-
-def rng_diagnostics(sequence):
-    return {
-        "entropy": entropy(sequence),
-        "lag1": autocorrelation(sequence, 1),
-        "lag2": autocorrelation(sequence, 2),
-        "lag3": autocorrelation(sequence, 3),
-        "runs": run_statistics(sequence),
-        "change": change_point(sequence)
-    }
-
-
-# =========================================================
-# DICE NUMBER LAB
-# =========================================================
-
-def dice_lab(dice):
-    digits = [int(char) for char in dice]
-    counts = Counter(digits)
-
-    pairs = []
-
-    if len(digits) >= 2:
-        pairs.append(
-            f"{digits[0]}{digits[1]}"
-        )
-
-    triplet = None
-
-    if len(digits) == 3:
-        triplet = "".join(map(str, digits))
-
-    return {
-        "digits": digits,
-        "counts": counts,
-        "pairs": pairs,
-        "triplet": triplet,
-        "sum": sum(digits),
-        "unique": len(set(digits))
-    }
-
-
-# =========================================================
-# TECHNICAL ANALOGY LAB
-# =========================================================
-
-def ema(values, period):
-    if not values:
-        return []
-
-    alpha = 2 / (period + 1)
-    result = [values[0]]
-
-    for value in values[1:]:
-        result.append(
-            alpha * value +
-            (1 - alpha) * result[-1]
-        )
-
-    return result
-
-
-def technical_lab(sequence):
-    values = [
-        1.0 if value == "B" else 0.0
-        for value in sequence
-    ]
-
-    e3 = ema(values, 3)
-    e8 = ema(values, 8)
-
-    changes = [
-        values[index] - values[index - 1]
-        for index in range(1, len(values))
-    ]
-
-    recent = changes[-7:]
-
-    gains = [
-        max(value, 0)
-        for value in recent
-    ]
-
-    losses = [
-        max(-value, 0)
-        for value in recent
-    ]
-
-    avg_gain = mean(gains)
-    avg_loss = mean(losses)
-
-    if avg_loss == 0:
-        rsi = 100 if avg_gain > 0 else 50
-    else:
-        rsi = 100 - (
-            100 / (1 + avg_gain / avg_loss)
-        )
-
-    roc = None
-
-    if len(values) >= 6:
-        roc = values[-1] - values[-6]
-
-    return {
-        "rsi": rsi,
-        "ema3": e3[-1],
-        "ema8": e8[-1],
-        "macd": e3[-1] - e8[-1],
-        "roc": roc
-    }
-
-
-# =========================================================
-# MAIN PREDICTION ENGINE
-# =========================================================
-
-def model_probability(sequence):
-    """
-    Symmetric ensemble.
-
-    Tidak memakai:
-    - Total B/K sebagai prediktor.
-    - Sisi hasil terakhir sebagai aturan otomatis.
-    - Aturan wajib membalik streak.
-    - Angka dadu terbaru sebagai hubungan palsu.
-
-    Hanya menggunakan pola historis dengan dukungan.
-    """
-
-    if len(sequence) < 8:
-        return 0.5
-
-    evidence = []
-
-    # Markov adaptif orde 1-5.
-    for order in range(1, 6):
-        probability, support = context_model(
-            sequence,
-            order
-        )
-
-        if probability is None:
-            continue
-
-        if support < 2:
-            continue
-
-        # Bobot berdasarkan dukungan dan sedikit
-        # preferensi pada konteks yang lebih panjang.
-        weight = (
-            math.sqrt(support) *
-            (1 + order * 0.10)
-        )
-
-        evidence.append((
-            probability - 0.5,
-            weight
-        ))
-
-    # Pattern DNA: pola terakhir dan hasil lanjutannya.
-    dna = pattern_dna(sequence)
-
-    for item in dna:
-        support = item["support"]
-
-        if support < 2:
-            continue
-
-        raw = (
-            item["b"] + 2
-        ) / (
-            support + 4
-        )
-
-        reliability = support / (support + 4)
-
-        probability = (
-            0.5 +
-            (raw - 0.5) * reliability
-        )
-
-        weight = math.sqrt(support) * 0.75
-
-        evidence.append((
-            probability - 0.5,
-            weight
-        ))
-
-    # Streak hanya digunakan jika ada contoh historis.
-    streak_probability, streak_support = (
-        streak_followup(sequence)
+    return (
+        0.5 + (raw - 0.5) * reliability,
+        len(following)
     )
 
-    if streak_probability is not None and streak_support >= 2:
-        evidence.append((
-            streak_probability - 0.5,
-            math.sqrt(streak_support) * 0.60
-        ))
 
-    if not evidence:
-        return 0.5
+def component_pattern_dna(seq, size):
+    if len(seq) <= size:
+        return 0.5, 0
 
-    total_weight = sum(
-        weight for _, weight in evidence
+    context = tuple(seq[-size:])
+    following = []
+
+    for i in range(size, len(seq)):
+        if tuple(seq[i - size:i]) == context:
+            following.append(seq[i])
+
+    if len(following) < 2:
+        return 0.5, len(following)
+
+    raw = smoothed_probability(following, 0.5, 4.0)
+    reliability = len(following) / (len(following) + 5.0)
+
+    return (
+        0.5 + (raw - 0.5) * reliability,
+        len(following)
     )
+
+
+def component_streak(seq):
+    last, length = current_streak(seq)
+
+    if last is None:
+        return 0.5, 0
+
+    following = []
+
+    # Cari streak historis dengan warna dan panjang yang sama.
+    for i in range(1, len(seq)):
+        previous_color = seq[i - 1]
+
+        run_length = 1
+        j = i - 2
+
+        while j >= 0 and seq[j] == previous_color:
+            run_length += 1
+            j -= 1
+
+        if previous_color == last and run_length == length:
+            following.append(seq[i])
+
+    if len(following) < 2:
+        return 0.5, len(following)
+
+    raw = smoothed_probability(following, 0.5, 4.0)
+    reliability = len(following) / (len(following) + 5.0)
+
+    return (
+        0.5 + (raw - 0.5) * reliability,
+        len(following)
+    )
+
+
+def component_period(seq):
+    candidates = []
+
+    for lag in range(2, min(9, len(seq) - 2)):
+        matches = 0
+        total = 0
+
+        for i in range(lag, len(seq)):
+            total += 1
+            if seq[i] == seq[i - lag]:
+                matches += 1
+
+        if total >= 5:
+            rate = matches / total
+            candidates.append((rate, lag, total))
+
+    if not candidates:
+        return 0.5, 0, None
+
+    rate, best_lag, support = max(candidates)
+
+    # Jangan gunakan periode yang kecocokannya lemah.
+    if rate < 0.70:
+        return 0.5, support, best_lag
+
+    predicted = seq[-best_lag]
+    strength = min(0.35, (rate - 0.5) * 0.7)
+
+    probability = (
+        0.5 + strength
+        if predicted == 1
+        else 0.5 - strength
+    )
+
+    return probability, support, best_lag
+
+
+def predict_probability(seq):
+    components = []
+
+    definitions = [
+        ("Recent 5", component_recent(seq, 5), 0.18),
+        ("Recent 10", component_recent(seq, 10), 0.12),
+        ("Markov 1", component_markov(seq, 1), 0.16),
+        ("Markov 2", component_markov(seq, 2), 0.14),
+        ("Markov 3", component_markov(seq, 3), 0.10),
+        ("DNA 3", component_pattern_dna(seq, 3), 0.10),
+        ("DNA 4", component_pattern_dna(seq, 4), 0.08),
+        ("Streak", component_streak(seq), 0.07),
+    ]
+
+    total_weight = 0.0
+    weighted_probability = 0.0
+
+    for name, (probability, support), weight in definitions:
+        # Komponen tanpa bukti tidak diberi pengaruh.
+        if support <= 0:
+            continue
+
+        effective_weight = weight * min(
+            1.0,
+            support / 3.0
+        )
+
+        total_weight += effective_weight
+        weighted_probability += (
+            probability * effective_weight
+        )
+
+        components.append({
+            "name": name,
+            "probability": probability,
+            "support": support
+        })
+
+    period_probability, period_support, period_lag = (
+        component_period(seq)
+    )
+
+    if period_support >= 5 and period_probability != 0.5:
+        effective_weight = 0.05
+        total_weight += effective_weight
+        weighted_probability += (
+            period_probability * effective_weight
+        )
+
+        components.append({
+            "name": "Period",
+            "probability": period_probability,
+            "support": period_support
+        })
 
     if total_weight <= 0:
-        return 0.5
+        return 0.5, components, period_lag
 
-    deviation = sum(
-        signal * weight
-        for signal, weight in evidence
-    ) / total_weight
+    probability = weighted_probability / total_weight
 
-    # Batasi kekuatan sinyal agar sampel kecil
-    # tidak menghasilkan keyakinan berlebihan.
-    deviation = max(
-        -0.20,
-        min(0.20, deviation)
-    )
+    # Shrink hasil ke netral karena sampel hanya 20 history.
+    sample_factor = min(1.0, len(seq) / 25.0)
+    probability = 0.5 + (
+        probability - 0.5
+    ) * sample_factor
 
-    return 0.5 + deviation
+    return clamp(probability), components, period_lag
 
 
-# =========================================================
-# WALK-FORWARD VALIDATION
-# =========================================================
+# ---------------------------------------------------------
+# WALK-FORWARD BACKTEST
+# ---------------------------------------------------------
 
-def walk_forward(sequence):
-    predictions = []
-    actual = []
-
-    for index in range(8, len(sequence)):
-        training = sequence[:index]
-
-        probability = model_probability(training)
-
-        predictions.append(probability)
-        actual.append(
-            1 if sequence[index] == "B" else 0
-        )
-
-    if not actual:
+def brier_score(predictions):
+    if not predictions:
         return None
 
-    brier = mean([
-        (p - y) ** 2
-        for p, y in zip(predictions, actual)
-    ])
+    return sum(
+        (probability - actual) ** 2
+        for probability, actual in predictions
+    ) / len(predictions)
 
-    baseline = mean([
-        (0.5 - y) ** 2
-        for y in actual
-    ])
 
-    correct = 0
+def walk_forward_test(seq):
+    model_results = []
+    last_results = []
+    inverse_results = []
+    majority_results = []
+    neutral_results = []
 
-    for p, y in zip(predictions, actual):
-        if p > 0.5 and y == 1:
-            correct += 1
-        elif p < 0.5 and y == 0:
-            correct += 1
-        elif p == 0.5:
-            # Netral tidak dihitung sebagai kemenangan.
-            pass
+    start = max(8, len(seq) // 2)
+
+    for index in range(start, len(seq)):
+        train = seq[:index]
+        actual = seq[index]
+
+        model_probability, _, _ = predict_probability(train)
+
+        last_probability = (
+            0.75 if train[-1] == 1 else 0.25
+        )
+
+        inverse_probability = (
+            0.75 if train[-1] == 0 else 0.25
+        )
+
+        majority = (
+            sum(train) / len(train)
+        )
+
+        majority_probability = (
+            0.75 if majority > 0.5
+            else 0.25 if majority < 0.5
+            else 0.5
+        )
+
+        model_results.append((model_probability, actual))
+        last_results.append((last_probability, actual))
+        inverse_results.append((inverse_probability, actual))
+        majority_results.append((majority_probability, actual))
+        neutral_results.append((0.5, actual))
 
     return {
-        "count": len(actual),
-        "brier": brier,
-        "baseline": baseline,
-        "correct": correct,
-        "accuracy": correct / len(actual),
-        "predicted_b": sum(p > 0.5 for p in predictions),
-        "predicted_k": sum(p < 0.5 for p in predictions),
-        "neutral": sum(p == 0.5 for p in predictions)
+        "count": len(model_results),
+        "model": brier_score(model_results),
+        "last": brier_score(last_results),
+        "inverse": brier_score(inverse_results),
+        "majority": brier_score(majority_results),
+        "neutral": brier_score(neutral_results)
     }
 
 
-# =========================================================
-# FINAL ANALYSIS
-# =========================================================
+# ---------------------------------------------------------
+# DICE ANALYSIS
+# ---------------------------------------------------------
 
-def analyze(games, dice):
-    sequence = [
-        game["result"]
-        for game in games
+def analyze_dice(dice_text):
+    if not re.fullmatch(r"\d{2,3}", dice_text or ""):
+        return None
+
+    digits = [int(char) for char in dice_text]
+
+    digit_counts = Counter(digits)
+
+    pairs = [
+        dice_text[i:i + 2]
+        for i in range(len(dice_text) - 1)
     ]
 
-    b_count = sequence.count("B")
-    k_count = sequence.count("K")
+    return {
+        "raw": dice_text,
+        "digits": digits,
+        "sum": sum(digits),
+        "counts": digit_counts,
+        "pairs": pairs
+    }
 
-    probability = model_probability(sequence)
 
-    # NETRAL jika sinyal tidak cukup kuat.
-    if probability >= 0.56:
+# ---------------------------------------------------------
+# FULL REPORT
+# ---------------------------------------------------------
+
+def analyze(games, dice_text):
+    seq = to_binary(games)
+
+    b_count = sum(seq)
+    k_count = len(seq) - b_count
+
+    recent5 = seq[-5:]
+    recent10 = seq[-10:]
+
+    streak_color, streak_length = current_streak(seq)
+
+    entropy = binary_entropy(seq)
+    runs = run_count(seq)
+
+    ac1 = autocorrelation(seq, 1)
+    ac2 = autocorrelation(seq, 2)
+    ac3 = autocorrelation(seq, 3)
+
+    probability, components, period_lag = (
+        predict_probability(seq)
+    )
+
+    test = walk_forward_test(seq)
+
+    baselines = [
+        value for key, value in test.items()
+        if key in ("last", "inverse", "majority", "neutral")
+        and value is not None
+    ]
+
+    best_baseline = min(baselines) if baselines else None
+
+    enough_test = test["count"] >= 6
+
+    has_edge = (
+        enough_test
+        and test["model"] is not None
+        and best_baseline is not None
+        and test["model"] < best_baseline - 0.01
+        and abs(probability - 0.5) >= 0.06
+    )
+
+    if not has_edge:
+        prediction = "NETRAL"
+        decision = (
+            "Belum ada bukti backtest yang cukup "
+            "untuk mengungguli strategi dasar."
+        )
+    elif probability >= 0.56:
         prediction = "B"
+        decision = "Model memiliki keunggulan historis terbatas."
     elif probability <= 0.44:
         prediction = "K"
+        decision = "Model memiliki keunggulan historis terbatas."
     else:
         prediction = "NETRAL"
+        decision = "Skor model terlalu dekat dengan netral."
 
-    confidence = abs(probability - 0.5) * 200
+    pattern_counts = {}
+    for size in range(2, 6):
+        counts = repeated_patterns(seq, size)
+        repeated = [
+            (pattern, count)
+            for pattern, count in counts.items()
+            if count >= 2
+        ]
+        pattern_counts[size] = len(repeated)
 
-    last, streak = streak_info(sequence)
-
-    markov_results = markov_lab(sequence)
-    dna_results = pattern_dna(sequence)
-
-    structure = rng_diagnostics(sequence)
-    technical = technical_lab(sequence)
-
-    validation = walk_forward(sequence)
-    dice_data = dice_lab(dice)
-
-    digit_counts = dice_data["counts"]
+    dice = analyze_dice(dice_text)
 
     lines = [
-        "🎲 DADUGO V10000+++++",
-        "ADVANCED PATTERN & RNG RESEARCH",
+        "🧠 DADUGO V11000 AI ANALYZER",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"History dianalisis: {len(games)} game",
+        f"Urutan: {' '.join('B' if x else 'K' for x in seq)}",
         "",
-        "✅ HISTORY VALID",
-        f"Total GAME: {len(games)}/20",
-        f"GAME {games[0]['id']} - {games[-1]['id']}",
-        f"B: {b_count} | K: {k_count}",
+        "📊 ANALISIS 20 HISTORY",
+        f"Besar: {b_count} | Kecil: {k_count}",
+        f"5 terbaru: {' '.join('B' if x else 'K' for x in recent5)}",
+        f"10 terbaru: {' '.join('B' if x else 'K' for x in recent10)}",
+        f"Streak sekarang: {color(streak_color) if streak_color is not None else '-'} x{streak_length}",
+        f"Entropy: {entropy:.3f}",
+        f"Pergantian run: {runs}",
         "",
-        "🎲 DICE NUMBER ENGINE",
-        f"Angka terbaru: {dice}",
-        f"Jumlah digit: {len(dice)}",
-        f"Jumlah angka: {dice_data['sum']}",
-        f"Digit unik: {dice_data['unique']}",
-        "Frekuensi digit: " + " | ".join(
-            f"{number}:{digit_counts.get(number, 0)}"
-            for number in range(1, 7)
-        ),
-        f"Pasangan: {dice_data['pairs']}",
-        f"Triplet: {dice_data['triplet'] or '-'}",
+        "🔬 ANALISIS POLA",
+        f"Markov/DNA aktif: {len(components)} komponen",
+        f"Pola berulang ukuran 2: {pattern_counts[2]}",
+        f"Pola berulang ukuran 3: {pattern_counts[3]}",
+        f"Pola berulang ukuran 4: {pattern_counts[4]}",
+        f"Pola berulang ukuran 5: {pattern_counts[5]}",
+        f"Autokorelasi lag 1: {ac1:.3f}" if ac1 is not None else "Autokorelasi lag 1: data kurang",
+        f"Autokorelasi lag 2: {ac2:.3f}" if ac2 is not None else "Autokorelasi lag 2: data kurang",
+        f"Autokorelasi lag 3: {ac3:.3f}" if ac3 is not None else "Autokorelasi lag 3: data kurang",
+        f"Periode kandidat: {period_lag if period_lag else 'belum terdeteksi'}",
         "",
-        "🧬 PATTERN DNA"
+        "🧪 WALK-FORWARD TEST",
+        f"Jumlah pengujian: {test['count']}",
+        f"Model Brier: {test['model']:.4f}" if test["model"] is not None else "Model Brier: -",
+        f"Ikuti hasil terakhir: {test['last']:.4f}" if test["last"] is not None else "Ikuti hasil terakhir: -",
+        f"Balik hasil terakhir: {test['inverse']:.4f}" if test["inverse"] is not None else "Balik hasil terakhir: -",
+        f"Mayoritas: {test['majority']:.4f}" if test["majority"] is not None else "Mayoritas: -",
+        f"Netral 50:50: {test['neutral']:.4f}" if test["neutral"] is not None else "Netral 50:50: -",
+        "",
+        "🎲 ANALISIS DADU"
     ]
 
-    if dna_results:
-        for item in dna_results:
-            lines.append(
-                f"{item['pattern']} → "
-                f"B:{item['b']} K:{item['k']} "
-                f"(n={item['support']})"
-            )
+    if dice:
+        counts_text = ", ".join(
+            f"{digit}:{count}"
+            for digit, count in sorted(dice["counts"].items())
+        )
+
+        lines.extend([
+            f"Angka mentah: {dice['raw']}",
+            f"Digit: {' '.join(map(str, dice['digits']))}",
+            f"Jumlah digit: {dice['sum']}",
+            f"Frekuensi digit: {counts_text}",
+            f"Pasangan digit: {', '.join(dice['pairs'])}"
+        ])
     else:
-        lines.append(
-            "Belum ditemukan pola berulang dengan hasil lanjutan."
-        )
+        lines.append("Data dadu tidak valid.")
 
-    lines += [
+    lines.extend([
         "",
-        "🔗 MARKOV ADAPTIVE ENGINE"
-    ]
-
-    for item in markov_results:
-        p = item["probability"]
-
-        if p is None:
-            lines.append(
-                f"Orde {item['order']}: "
-                f"belum ada pola pendukung"
-            )
-        else:
-            lines.append(
-                f"Orde {item['order']}: "
-                f"B {p * 100:.1f}% / "
-                f"K {(1 - p) * 100:.1f}% "
-                f"(n={item['support']})"
-            )
-
-    lines += [
+        "⏰ ANALISIS JAM",
+        "Timestamp tiap GAME tidak tersedia.",
+        "Siklus jam belum bisa diuji secara valid.",
         "",
-        "🔄 STREAK ANALYSIS",
-        f"Streak terakhir: {last} x{streak}"
-    ]
-
-    streak_p, streak_n = streak_followup(sequence)
-
-    if streak_p is not None:
-        lines.append(
-            f"Contoh historis setelah streak: {streak_n}"
-        )
-        lines.append(
-            f"Distribusi lanjutan: "
-            f"B {streak_p * 100:.1f}% / "
-            f"K {(1 - streak_p) * 100:.1f}%"
-        )
-    else:
-        lines.append(
-            "Belum ada cukup contoh streak pembanding."
-        )
-
-    lines += [
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🎯 HASIL: {prediction}",
+        f"Skor model: {probability * 100:.1f}/100",
+        decision,
         "",
-        "🧪 RNG DIAGNOSTICS",
-        f"Entropy: {structure['entropy']:.3f} bit",
-        f"Run count: {structure['runs']['runs']}",
-        f"Longest run: {structure['runs']['longest']}",
-        f"Pergantian B/K: {structure['runs']['switches']}"
-    ]
-
-    for lag in (1, 2, 3):
-        value = structure[f"lag{lag}"]
-
-        lines.append(
-            f"Autokorelasi lag-{lag}: "
-            f"{value:.3f}" if value is not None
-            else f"Autokorelasi lag-{lag}: tidak tersedia"
-        )
-
-    if structure["change"] is not None:
-        lines.append(
-            f"Perubahan distribusi indikatif: "
-            f"{structure['change']:+.2f}"
-        )
-    else:
-        lines.append(
-            "Change point: tidak terdeteksi"
-        )
-
-    lines += [
-        "",
-        "📈 TECHNICAL ANALOGY LAB",
-        f"RSI-7: {technical['rsi']:.1f}",
-        f"EMA-3: {technical['ema3']:.3f}",
-        f"EMA-8: {technical['ema8']:.3f}",
-        f"MACD: {technical['macd']:.3f}",
-        (
-            f"ROC-5: {technical['roc']:.3f}"
-            if technical["roc"] is not None
-            else "ROC: data kurang"
-        ),
-        "",
-        "🧠 WALK-FORWARD VALIDATION"
-    ]
-
-    if validation:
-        lines += [
-            f"Prediksi diuji: {validation['count']}",
-            f"Benar: {validation['correct']}",
-            f"Accuracy: {validation['accuracy'] * 100:.1f}%",
-            f"Brier Score: {validation['brier']:.3f}",
-            f"Baseline 50/50: {validation['baseline']:.3f}",
-            (
-                "Prediksi B/K/Netral: "
-                f"{validation['predicted_b']}/"
-                f"{validation['predicted_k']}/"
-                f"{validation['neutral']}"
-            )
-        ]
-
-        if validation["count"] < 12:
-            lines.append(
-                "Peringatan: sampel pengujian masih kecil."
-            )
-    else:
-        lines.append(
-            "Data pengujian belum cukup."
-        )
-
-    lines += [
-        "",
-        "🛡️ ANTI-MAJORITY CHECK",
-        "Total B/K tidak digunakan sebagai prediktor.",
-        "Tidak ada aturan otomatis mengikuti hasil terakhir.",
-        "Tidak ada aturan otomatis membalik streak.",
-        "",
-        "📊 MODEL SCORE",
-        f"B: {probability * 100:.1f}%",
-        f"K: {(1 - probability) * 100:.1f}%",
-        f"Kekuatan sinyal: {confidence:.1f}%",
-        "",
-        "🔮 HASIL AKHIR"
-    ]
-
-    if prediction == "B":
-        lines.append("B — BESAR")
-    elif prediction == "K":
-        lines.append("K — KECIL")
-    else:
-        lines.append(
-            "NETRAL — bukti pola belum cukup kuat."
-        )
-
-    lines += [
-        "",
-        "⚠️ CATATAN PENTING",
-        "Skor model bukan probabilitas kemenangan terkalibrasi.",
-        "20 history terlalu sedikit untuk memastikan pola RNG.",
-        "Angka dadu terbaru hanya dianalisis secara deskriptif.",
-        "Hubungan dadu dan B/K memerlukan data pasangan historis.",
-        "Analisis ini tidak membongkar RNG Telegram.",
-        "Tidak ada jaminan hasil prediksi."
-    ]
+        "Catatan: skor model bukan peluang menang.",
+        "Analisis dadu belum menjadi prediktor B/K karena belum ada pasangan data dadu dan hasil historis.",
+        "Hasil dadu/RNG bisa tetap acak."
+    ])
 
     return "\n".join(lines)
 
 
-# =========================================================
-# TELEGRAM MESSAGE FLOW
-# =========================================================
+# ---------------------------------------------------------
+# TELEGRAM UPDATE HANDLER
+# ---------------------------------------------------------
 
-def handle(update):
-    message = (
-        update.get("message") or
-        update.get("edited_message")
-    )
+def process_update(update):
+    message = update.get("message") or update.get("edited_message")
 
     if not message:
         return
 
-    chat = message["chat"]["id"]
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
+
+    if not chat_id:
+        return
+
     text = (message.get("text") or "").strip()
+    message_id = message.get("message_id")
 
     if not text:
         return
 
     if text.startswith("/start"):
-        send(
-            chat,
-            "🎲 DADUGO V10000+++++ AKTIF\n\n"
-            "1. Kirim 20 history GAME.\n"
-            "2. Bot meminta angka dadu terakhir.\n"
-            "3. BALAS pesan bot dengan 2 atau 3 digit.\n"
-            "4. Bot menjalankan analisis lengkap.\n\n"
-            "Contoh angka: 26 atau 253\n\n"
-            "Prediksi tidak dijamin benar."
+        send_message(
+            chat_id,
+            "🎲 DADUGO V11000 aktif.\n\n"
+            "Kirim maksimal 20 history dengan format:\n"
+            "GAME 487 : B 2-0 3.00\n"
+            "GAME 486 : K 1-2 2.00\n\n"
+            "Setelah itu bot akan meminta angka dadu 2 atau 3 digit.\n"
+            "Balas langsung pesan permintaan angka dadu tersebut."
         )
         return
 
-    if text.startswith("/cancel"):
-        send(
-            chat,
-            "Proses dibatalkan.\n"
-            "Kirim history baru untuk memulai lagi."
-        )
-        return
-
-    # Tahap kedua: angka dadu harus membalas prompt.
+    # Tahap kedua: angka dadu harus berupa balasan ke pesan prompt.
     reply = message.get("reply_to_message")
 
     if reply:
-        games = decode_history(
-            reply.get("text", "")
-        )
+        reply_text = reply.get("text") or ""
+        games = decode_history(reply_text)
 
         if games:
-            if not re.fullmatch(r"[1-6]{2,3}", text):
-                send(
-                    chat,
-                    "❌ ANGKA DADU TIDAK VALID\n\n"
-                    "Kirim 2 atau 3 digit.\n"
-                    "Setiap digit harus 1 sampai 6.\n\n"
-                    "Contoh: 26 atau 253",
-                    message["message_id"]
+            if not re.fullmatch(r"\d{2,3}", text):
+                send_message(
+                    chat_id,
+                    "⚠️ Angka dadu harus 2 atau 3 digit angka.\n"
+                    "Contoh: 26 atau 253.\n"
+                    "Balas kembali pesan permintaan angka dadu."
                 )
                 return
 
-            send(
-                chat,
-                analyze(games, text)
-            )
+            report = analyze(games, text)
+            send_message(chat_id, report)
             return
 
-    # Tahap pertama: baca history.
-    games, error = parse_history(text)
+    # Tahap pertama: terima history.
+    games = parse_history(text)
 
-    if error:
-        send(
-            chat,
-            "❌ HISTORY BELUM VALID\n\n" + error
+    if len(games) < MIN_HISTORY:
+        send_message(
+            chat_id,
+            "⚠️ History belum valid atau jumlahnya kurang.\n\n"
+            "Kirim minimal 8 dan maksimal 20 baris dengan format:\n"
+            "GAME 487 : B 2-0 3.00\n"
+            "GAME 486 : K 1-2 2.00\n\n"
+            "Huruf B/K harus ada di setiap baris."
         )
         return
 
-    b_count = sum(
-        game["result"] == "B"
-        for game in games
-    )
-
-    k_count = sum(
-        game["result"] == "K"
-        for game in games
-    )
+    marker = MARKER + encode_history(games)
 
     prompt = (
-        "✅ HISTORY BERHASIL DIBACA: 20/20\n"
-        f"GAME {games[0]['id']} - GAME {games[-1]['id']}\n"
-        f"B: {b_count} | K: {k_count}\n\n"
-        "👇 BALAS PESAN INI DENGAN ANGKA DADU TERAKHIR.\n"
-        "Contoh: 26 atau 253\n\n"
-        "Belum ada prediksi.\n\n"
-        + MARKER + encode_history(games)
+        f"✅ {len(games)} history berhasil dibaca.\n"
+        "Saya akan menganalisis seluruh history tersebut.\n\n"
+        "Sekarang kirim angka dadu terakhir (2 atau 3 digit).\n"
+        "Contoh: 26 atau 253.\n\n"
+        "⚠️ Tekan Reply/Balas pada pesan ini saat mengirim angka.\n\n"
+        f"{marker}"
     )
 
-    send(
-        chat,
+    send_message(
+        chat_id,
         prompt,
-        force=True
+        reply_to=message_id,
+        force_reply=True
     )
 
 
-# =========================================================
-# VERCEL WEBHOOK
-# =========================================================
+# ---------------------------------------------------------
+# VERCEL SERVERLESS HANDLER
+# ---------------------------------------------------------
 
 class handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = json.dumps({
             "status": "Bot webhook aktif",
-            "engine": "Dadugo V10000+++++"
+            "version": "V11000"
         }).encode("utf-8")
 
         self.send_response(200)
-        self.send_header(
-            "Content-Type",
-            "application/json"
-        )
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
     def do_POST(self):
         if WEBHOOK_SECRET:
-            supplied = self.headers.get(
-                "X-Telegram-Bot-Api-Secret-Token",
-                ""
+            received_secret = self.headers.get(
+                "X-Telegram-Bot-Api-Secret-Token", ""
             )
 
-            if supplied != WEBHOOK_SECRET:
+            if received_secret != WEBHOOK_SECRET:
                 self.send_response(403)
                 self.end_headers()
                 return
 
         try:
-            length = int(
-                self.headers.get("Content-Length", "0")
-            )
+            length = int(self.headers.get("Content-Length", "0"))
 
-            if length <= 0 or length > 100000:
-                raise ValueError("Request tidak valid")
+            if length <= 0 or length > 1_000_000:
+                raise ValueError("Ukuran request tidak valid.")
 
             raw = self.rfile.read(length)
+            update = json.loads(raw.decode("utf-8"))
 
-            update = json.loads(
-                raw.decode("utf-8")
-            )
+            process_update(update)
 
-            handle(update)
+            body = b'{"ok":true}'
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         except Exception:
-            logging.exception(
-                "Dadugo webhook error"
-            )
+            body = b'{"ok":false}'
 
-        self.send_response(200)
-        self.send_header(
-            "Content-Type",
-            "application/json"
-        )
-        self.end_headers()
-        self.wfile.write(b'{"ok":true}')
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return
