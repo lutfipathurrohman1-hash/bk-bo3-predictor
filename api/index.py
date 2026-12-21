@@ -3,890 +3,366 @@ import re
 import json
 import zlib
 import base64
+import math
 import urllib.request
-from http.server import BaseHTTPRequestHandler
 from collections import Counter
+from http.server import BaseHTTPRequestHandler
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()
+WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET', '').strip()
+VERSION = 'V700000+++++'
+MARKER = 'DADUGO_V700000_STATE:'
+MAX_STATE_CHARS = 12000
 
-VERSION = "DADUGO V500000+++++"
-MARKER = "DADUGO_V500000_DATA:"
-MAX_GAMES = 20
-
-GAME_RE = re.compile(
-    r"^\s*GAME\s*(\d+)\s*[:：]\s*([BK])\b",
-    re.I | re.M
-)
-
-DICE_RE = re.compile(
-    r"(?:DICE|DADU)\s*[:=]\s*(\d{2,3})",
-    re.I
-)
-
-MARKER_RE = re.compile(
-    re.escape(MARKER) + r"([A-Za-z0-9_-]+)"
-)
+GAME_RE = re.compile(r'^\s*GAME\s*(\d+)\s*[:：]\s*([BK])\b', re.I | re.M)
+DICE_RE = re.compile(r'^\s*([1-6]{2,3})\s*$', re.M)
 
 
-# =========================================================
-# TELEGRAM API
-# =========================================================
-
-def telegram(method, payload):
+def api_call(method, payload):
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN belum diatur di Environment Variables Vercel."
-        )
-
-    url = "https://api.telegram.org/bot{}/{}".format(
-        BOT_TOKEN, method
-    )
-
-    data = json.dumps(payload).encode("utf-8")
-
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"}
-    )
-
-    with urllib.request.urlopen(req, timeout=20) as response:
-        result = json.loads(
-            response.read().decode("utf-8")
-        )
-
-    if not result.get("ok"):
-        raise RuntimeError("Telegram API menolak permintaan.")
-
-    return result.get("result")
-
-
-def send_text(chat_id, text, reply_to=None, force_reply=False):
-    payload = {
-        "chat_id": chat_id,
-        "text": text
-    }
-
-    if reply_to is not None:
-        payload["reply_to_message_id"] = reply_to
-        payload["allow_sending_without_reply"] = True
-
-    if force_reply:
-        payload["reply_markup"] = {
-            "force_reply": True,
-            "selective": True,
-            "input_field_placeholder": "Balas dengan 2 atau 3 angka dadu"
-        }
-
-    return telegram("sendMessage", payload)
-
-
-# =========================================================
-# TEMPORARY STATE
-# History disimpan di dalam pesan ForceReply.
-# Tidak membutuhkan Redis atau database.
-# =========================================================
-
-def encode_state(games):
-    raw = json.dumps(
-        {
-            "v": 500000,
-            "games": games
-        },
-        separators=(",", ":")
-    ).encode("utf-8")
-
-    token = base64.urlsafe_b64encode(
-        zlib.compress(raw, 9)
-    ).decode("ascii").rstrip("=")
-
-    return MARKER + token
-
-
-def decode_state(text):
-    match = MARKER_RE.search(text or "")
-
-    if not match:
         return None
-
-    token = match.group(1)
-    token += "=" * ((4 - len(token) % 4) % 4)
-
+    url = 'https://api.telegram.org/bot' + BOT_TOKEN + '/' + method
+    data = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
     try:
-        raw = zlib.decompress(
-            base64.urlsafe_b64decode(token.encode("ascii"))
-        )
-
-        data = json.loads(raw.decode("utf-8"))
-        games = data.get("games")
-
-        if not isinstance(games, list) or not games:
-            return None
-
-        clean = []
-
-        for item in games[-MAX_GAMES:]:
-            if (
-                isinstance(item, dict)
-                and item.get("outcome") in ("B", "K")
-                and str(item.get("id", "")).isdigit()
-            ):
-                clean.append({
-                    "id": str(item["id"]),
-                    "outcome": item["outcome"]
-                })
-
-        return clean or None
-
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return json.loads(response.read().decode('utf-8'))
     except Exception:
         return None
 
 
-# =========================================================
-# HISTORY PARSER
-# =========================================================
+def send_text(chat_id, text, reply_to=None, force_reply=False):
+    payload = {'chat_id': chat_id, 'text': text}
+    if reply_to:
+        payload['reply_to_message_id'] = reply_to
+    if force_reply:
+        payload['reply_markup'] = {
+            'force_reply': True,
+            'selective': True,
+            'input_field_placeholder': 'Balas dengan angka dadu 2 atau 3 digit'
+        }
+    return api_call('sendMessage', payload)
+
 
 def parse_history(text):
     found = {}
-
-    for match in GAME_RE.finditer(text or ""):
-        game_id = match.group(1)
-        outcome = match.group(2).upper()
-
-        found[game_id] = {
-            "id": game_id,
-            "outcome": outcome
-        }
-
-    games = sorted(
-        found.values(),
-        key=lambda x: int(x["id"])
-    )[-MAX_GAMES:]
-
-    return games
+    for match in GAME_RE.finditer(text or ''):
+        game_id = int(match.group(1))
+        result = match.group(2).upper()
+        found[game_id] = result
+    games = [{'id': k, 'result': found[k]} for k in sorted(found)]
+    return games[-20:]
 
 
-# =========================================================
-# BASIC STATISTICS
-# =========================================================
-
-def clamp(p, lo=0.03, hi=0.97):
-    return max(lo, min(hi, p))
+def encode_state(games):
+    raw = json.dumps(games, separators=(',', ':')).encode('utf-8')
+    token = base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode('ascii').rstrip('=')
+    return MARKER + token
 
 
-def smoothed_rate(values, alpha=1.0, beta=1.0):
-    if not values:
-        return 0.5
-
-    b = sum(1 for x in values if x == "B")
-
-    return (
-        b + alpha
-    ) / (
-        len(values) + alpha + beta
-    )
-
-
-# =========================================================
-# AI MODEL ENSEMBLE
-# =========================================================
-
-def model_predictions(seq):
-    n = len(seq)
-    out = {}
-
-    # Recent windows
-    for window in (5, 8, 12, 20):
-        out["Recent-{}".format(window)] = smoothed_rate(
-            seq[-window:]
-        )
-
-    # Markov order 1
-    if n >= 2:
-        prior = seq[-1]
-
-        pairs = [
-            seq[i + 1]
-            for i in range(n - 1)
-            if seq[i] == prior
-        ]
-
-        out["Markov-1"] = (
-            smoothed_rate(pairs)
-            if pairs else smoothed_rate(seq)
-        )
-    else:
-        out["Markov-1"] = 0.5
-
-    # Markov order 2
-    if n >= 3:
-        context = tuple(seq[-2:])
-
-        matches = [
-            seq[i + 2]
-            for i in range(n - 2)
-            if tuple(seq[i:i + 2]) == context
-        ]
-
-        local = (
-            smoothed_rate(matches)
-            if matches else smoothed_rate(seq)
-        )
-
-        support = len(matches)
-
-        out["Markov-2"] = (
-            support * local + 4.0 * smoothed_rate(seq)
-        ) / (support + 4.0)
-
-    else:
-        out["Markov-2"] = smoothed_rate(seq)
-
-    # DNA / N-gram pattern
-    dna_values = []
-
-    for order in (4, 3, 2):
-        if n <= order:
-            continue
-
-        context = tuple(seq[-order:])
-
-        matches = [
-            seq[i + order]
-            for i in range(n - order)
-            if tuple(seq[i:i + order]) == context
-        ]
-
-        if matches:
-            dna_values = matches
-            break
-
-    if dna_values:
-        local = smoothed_rate(dna_values)
-
-        out["DNA-pattern"] = (
-            len(dna_values) * local
-            + 5.0 * smoothed_rate(seq)
-        ) / (len(dna_values) + 5.0)
-
-    else:
-        out["DNA-pattern"] = smoothed_rate(seq)
-
-    # Transition
-    if n >= 2:
-        last = seq[-1]
-
-        after_last = [
-            seq[i + 1]
-            for i in range(n - 1)
-            if seq[i] == last
-        ]
-
-        out["Transition"] = (
-            smoothed_rate(after_last)
-            if after_last else 0.5
-        )
-
-    else:
-        out["Transition"] = 0.5
-
-    # Exponential recency
-    weights = [
-        0.86 ** (n - 1 - i)
-        for i in range(n)
-    ]
-
-    total = sum(weights)
-
-    out["Recency-EW"] = (
-        sum(
-            w for w, x in zip(weights, seq)
-            if x == "B"
-        ) + 1.0
-    ) / (total + 2.0)
-
-    # Streak AI
-    streak = 1
-
-    while (
-        streak < n
-        and seq[-1 - streak] == seq[-1]
-    ):
-        streak += 1
-
-    if n >= 2:
-        last = seq[-1]
-
-        same_after = [
-            seq[i + 1]
-            for i in range(n - 1)
-            if seq[i] == last
-        ]
-
-        transition_p = (
-            smoothed_rate(same_after)
-            if same_after else 0.5
-        )
-
-        shrink = min(
-            0.30,
-            0.08 * max(0, streak - 1)
-        )
-
-        out["Streak-AI"] = (
-            (1.0 - shrink) * transition_p
-            + shrink * smoothed_rate(seq)
-        )
-
-        out["Alternation-AI"] = (
-            0.75 * (1.0 - transition_p)
-            + 0.25 * smoothed_rate(seq)
-        )
-
-    else:
-        out["Streak-AI"] = 0.5
-        out["Alternation-AI"] = 0.5
-
-    return {
-        k: clamp(v)
-        for k, v in out.items()
-    }
-
-
-# =========================================================
-# BASELINE BENCHMARKS
-# Baseline hanya pembanding, bukan anggota ensemble AI.
-# =========================================================
-
-def baseline_predictions(seq):
-    if not seq:
-        return {
-            "Last-result": 0.5,
-            "Flip-last": 0.5,
-            "Majority": 0.5,
-            "Neutral": 0.5
-        }
-
-    last_p = (
-        0.80 if seq[-1] == "B"
-        else 0.20
-    )
-
-    return {
-        "Last-result": last_p,
-        "Flip-last": 1.0 - last_p,
-        "Majority": smoothed_rate(seq),
-        "Neutral": 0.5
-    }
-
-
-# =========================================================
-# WALK-FORWARD BACKTEST
-# Target tidak pernah dimasukkan ke data pelatihan.
-# =========================================================
-
-def brier(probabilities, outcomes):
-    if not outcomes:
+def decode_state(text):
+    if not text or MARKER not in text:
+        return None
+    token = text.split(MARKER, 1)[1].split()[0].strip()
+    try:
+        token += '=' * (-len(token) % 4)
+        raw = zlib.decompress(base64.urlsafe_b64decode(token.encode('ascii')))
+        games = json.loads(raw.decode('utf-8'))
+        if not isinstance(games, list) or not 5 <= len(games) <= 20:
+            return None
+        clean = []
+        for g in games:
+            if not isinstance(g, dict) or g.get('result') not in ('B', 'K'):
+                return None
+            clean.append({'id': int(g['id']), 'result': g['result']})
+        return clean
+    except Exception:
         return None
 
-    return sum(
-        (
-            p - (1.0 if y == "B" else 0.0)
-        ) ** 2
-        for p, y in zip(probabilities, outcomes)
-    ) / len(outcomes)
+
+def clamp(x, lo=0.05, hi=0.95):
+    return max(lo, min(hi, x))
 
 
-def walk_forward(seq):
-    model_rows = {}
-    base_rows = {}
-    actual = []
-
-    start = min(
-        8,
-        max(5, len(seq) - 1)
-    )
-
-    for end in range(start, len(seq)):
-        train = seq[:end]
-        target = seq[end]
-
-        # Prediksi hanya menggunakan train.
-        mp = model_predictions(train)
-        bp = baseline_predictions(train)
-
-        for name, p in mp.items():
-            model_rows.setdefault(name, []).append(p)
-
-        for name, p in bp.items():
-            base_rows.setdefault(name, []).append(p)
-
-        actual.append(target)
-
-    model_metrics = {}
-    base_metrics = {}
-
-    for name, values in model_rows.items():
-        model_metrics[name] = {
-            "brier": brier(values, actual),
-            "n": len(actual)
-        }
-
-    for name, values in base_rows.items():
-        base_metrics[name] = {
-            "brier": brier(values, actual),
-            "n": len(actual)
-        }
-
-    return model_metrics, base_metrics, len(actual)
+def smoothed_rate(items, prior=0.5, strength=4.0):
+    if not items:
+        return prior
+    b = sum(1 for x in items if x == 'B')
+    return (b + prior * strength) / (len(items) + strength)
 
 
-# =========================================================
-# META AI
-# Menggunakan skill historis dengan shrinkage.
-# Baseline tidak dicampurkan ke model ensemble.
-# =========================================================
-
-def meta_ensemble(
-    seq,
-    current_models,
-    model_metrics,
-    base_metrics,
-    test_n
-):
-    neutral = base_metrics.get(
-        "Neutral", {}
-    ).get("brier", 0.25)
-
-    weights = {}
-
-    if test_n >= 8 and neutral is not None:
-        for name, metrics in model_metrics.items():
-            score = metrics.get("brier")
-
-            if score is None:
-                continue
-
-            skill = neutral - score
-
-            if skill > 0:
-                weights[name] = (
-                    skill * test_n / (test_n + 20.0)
-                )
-
-    if weights:
-        total = sum(weights.values())
-
-        p = sum(
-            current_models[name] * weight
-            for name, weight in weights.items()
-        ) / total
-
-        active = sorted(
-            weights,
-            key=weights.get,
-            reverse=True
-        )
-
-        return clamp(p), active, weights
-
-    # Tidak ada bukti keunggulan: kembali netral.
-    return 0.5, [], {}
+def markov_probability(seq, order):
+    if len(seq) <= order:
+        return None
+    context = tuple(seq[-order:])
+    outcomes = []
+    for i in range(order, len(seq)):
+        if tuple(seq[i-order:i]) == context:
+            outcomes.append(seq[i])
+    if not outcomes:
+        return None
+    return smoothed_rate(outcomes, prior=smoothed_rate(seq[:-1], strength=8), strength=5 + order * 2)
 
 
-# =========================================================
-# DICE / RNG ANALYSIS
-# Deskriptif, bukan klaim membaca RNG internal.
-# =========================================================
+def dna_probability(seq, n):
+    if len(seq) <= n:
+        return None
+    context = tuple(seq[-n:])
+    outcomes = []
+    for i in range(n, len(seq)):
+        if tuple(seq[i-n:i]) == context:
+            outcomes.append(seq[i])
+    if len(outcomes) < 2:
+        return None
+    return smoothed_rate(outcomes, prior=smoothed_rate(seq[:-1], strength=10), strength=7 + n * 2)
 
-def dice_report(dice):
-    digits = [
-        int(ch)
-        for ch in dice
-    ]
 
-    counts = Counter(digits)
+def transition_probability(seq):
+    if len(seq) < 3:
+        return None
+    last = seq[-1]
+    outcomes = [seq[i+1] for i in range(len(seq)-1) if seq[i] == last]
+    if len(outcomes) < 2:
+        return None
+    return smoothed_rate(outcomes, prior=smoothed_rate(seq[:-1], strength=8), strength=6)
 
-    total = sum(digits)
 
-    even = sum(
-        1 for x in digits
-        if x % 2 == 0
-    )
+def streak_probability(seq):
+    if len(seq) < 3:
+        return None
+    last = seq[-1]
+    run = 1
+    for x in reversed(seq[:-1]):
+        if x == last:
+            run += 1
+        else:
+            break
+    # Shrink strongly: streak length alone is not reliable evidence.
+    recent = seq[-min(10, len(seq)):]
+    base = smoothed_rate(recent, strength=8)
+    signed = 1 if last == 'B' else -1
+    strength = min(0.035 * max(0, run - 1), 0.09)
+    return clamp(base + signed * strength)
 
-    odd = len(digits) - even
 
+def alternation_probability(seq):
+    if len(seq) < 4:
+        return None
+    transitions = sum(1 for a, b in zip(seq[-8:-1], seq[-7:]) if a != b)
+    total = min(7, len(seq)-1)
+    rate = transitions / total if total else 0
+    base = smoothed_rate(seq[:-1], strength=8)
+    # Only a tiny adjustment; alternation is not assumed to persist.
+    if rate >= 0.75:
+        return clamp(0.5 * base + 0.5 * (1 - base))
+    if rate <= 0.25:
+        return clamp(0.75 * base + 0.25 * (1 - base))
+    return base
+
+
+def recent_probability(seq, window):
+    part = seq[-min(window, len(seq)):]
+    if not part:
+        return None
+    return smoothed_rate(part, prior=0.5, strength=max(3, len(part) * 0.35))
+
+
+def model_predictions(seq):
     return {
-        "digits": digits,
-        "sum": total,
-        "even": even,
-        "odd": odd,
-        "unique": len(counts),
-        "counts": counts,
-        "pairs": [
-            dice[i:i + 2]
-            for i in range(len(dice) - 1)
-        ]
+        'Recent-5 AI': recent_probability(seq, 5),
+        'Recent-8 AI': recent_probability(seq, 8),
+        'Recent-12 AI': recent_probability(seq, 12),
+        'Markov-1 AI': markov_probability(seq, 1),
+        'Markov-2 AI': markov_probability(seq, 2),
+        'Markov-3 AI': markov_probability(seq, 3),
+        'DNA-2 AI': dna_probability(seq, 2),
+        'DNA-3 AI': dna_probability(seq, 3),
+        'Transition AI': transition_probability(seq),
+        'Streak AI': streak_probability(seq),
+        'Alternation AI': alternation_probability(seq),
     }
 
 
-# =========================================================
-# FINAL PREDICTION
-# =========================================================
+def brier(predictions, actuals):
+    if not predictions:
+        return None
+    return sum((p - (1.0 if y == 'B' else 0.0)) ** 2 for p, y in zip(predictions, actuals)) / len(predictions)
 
-def format_prediction(games, dice):
-    seq = [
-        g["outcome"]
-        for g in games
-    ]
 
-    models = model_predictions(seq)
+def walk_forward_scores(seq):
+    names = list(model_predictions(seq).keys())
+    scores = {name: [] for name in names}
+    actuals = []
+    # At each step, only use results strictly before the target index.
+    start = max(8, min(12, len(seq) - 4))
+    for target in range(start, len(seq)):
+        train = seq[:target]
+        preds = model_predictions(train)
+        actuals.append(seq[target])
+        for name in names:
+            p = preds.get(name)
+            if p is not None and math.isfinite(p):
+                scores[name].append((target, p, seq[target]))
+    return scores, actuals
 
-    model_metrics, base_metrics, test_n = (
-        walk_forward(seq)
-    )
 
-    p_b, active, weights = meta_ensemble(
-        seq,
-        models,
-        model_metrics,
-        base_metrics,
-        test_n
-    )
+def model_weights(seq):
+    scores, _ = walk_forward_scores(seq)
+    weights = {}
+    for name, rows in scores.items():
+        # Very small samples cannot establish an edge; keep a modest equal prior.
+        if len(rows) < 5:
+            weights[name] = 0.0
+            continue
+        loss = sum((p - (1.0 if y == 'B' else 0.0)) ** 2 for _, p, y in rows) / len(rows)
+        # Skill relative to neutral Brier 0.25, with shrinkage for tiny samples.
+        raw_skill = max(0.0, 0.25 - loss)
+        reliability = len(rows) / (len(rows) + 12.0)
+        weights[name] = raw_skill * reliability
+    total = sum(weights.values())
+    if total <= 1e-9:
+        return {k: 0.0 for k in weights}
+    return {k: v / total for k, v in weights.items()}
 
-    # Satu pilihan final.
-    if p_b > 0.5:
-        pick = "BESAR (B)"
 
-    elif p_b < 0.5:
-        pick = "KECIL (K)"
 
-    else:
-        # Tie-break paksa, bukan sinyal statistik.
-        pick = (
-            "BESAR (B)"
-            if seq[-1] == "K"
-            else "KECIL (K)"
-        )
+def baseline_report(seq):
+    rows = {'Last-result baseline': [], 'Majority baseline': [], 'Neutral baseline': []}
+    start = max(8, min(12, len(seq) - 4))
+    for target in range(start, len(seq)):
+        train = seq[:target]
+        actual = 1.0 if seq[target] == 'B' else 0.0
+        last_p = 1.0 if train[-1] == 'B' else 0.0
+        majority_p = 1.0 if train.count('B') > train.count('K') else 0.0
+        for name, p in (('Last-result baseline', last_p), ('Majority baseline', majority_p), ('Neutral baseline', 0.5)):
+            rows[name].append((p - actual) ** 2)
+    return {name: (sum(vals) / len(vals) if vals else None) for name, vals in rows.items()}
 
-    dice_data = dice_report(dice)
 
-    pct = p_b * 100.0
-
-    confidence = "RENDAH"
-
-    if (
-        active
-        and abs(p_b - 0.5) >= 0.08
-        and test_n >= 12
-    ):
-        confidence = "SEDANG (tetap tidak pasti)"
-
-    lines = [
-        "🎯 {}".format(VERSION),
-        "Data: {} game ({}–{})".format(
-            len(games),
-            games[0]["id"],
-            games[-1]["id"]
-        ),
-        "",
-        "PILIHAN FINAL: {}".format(pick),
-        "Skor model P(B): {:.1f}% | P(K): {:.1f}%".format(
-            pct,
-            100.0 - pct
-        ),
-        "Tingkat sinyal: {}".format(confidence),
-        "",
-        "🧠 AI MODEL & EVALUASI"
-    ]
-
+def final_prediction(games):
+    seq = [g['result'] for g in games]
+    preds = model_predictions(seq)
+    weights = model_weights(seq)
+    active = [(name, p, weights.get(name, 0.0)) for name, p in preds.items() if p is not None and weights.get(name, 0.0) > 0]
     if active:
-        lines.append(
-            "Model yang lolos evaluasi historis: "
-            + ", ".join(active[:4])
-        )
-
+        p_b = sum(p * w for _, p, w in active) / sum(w for _, _, w in active)
     else:
-        lines.append(
-            "Belum ada model yang terbukti mengalahkan "
-            "baseline netral pada data uji."
-        )
-
-        lines.append(
-            "Pilihan final di atas adalah pilihan paksa, "
-            "bukan keunggulan prediksi."
-        )
-
-    lines.append(
-        "Walk-forward: {} target uji; "
-        "tanpa memakai hasil target saat melatih.".format(
-            test_n
-        )
-    )
-
-    lines.extend([
-        "",
-        "📊 AI BENCHMARK BASELINE "
-        "(Brier lebih kecil lebih baik)"
-    ])
-
-    for name in (
-        "Neutral",
-        "Last-result",
-        "Flip-last",
-        "Majority"
-    ):
-        metric = base_metrics.get(
-            name, {}
-        ).get("brier")
-
-        value = (
-            "belum cukup data"
-            if metric is None
-            else "{:.3f}".format(metric)
-        )
-
-        lines.append(
-            "• {}: {}".format(name, value)
-        )
-
-    lines.extend([
-        "",
-        "🎲 ANALISIS DADU / RNG (deskriptif saja)",
-        "Angka: {} | jumlah digit: {} | genap: {} | ganjil: {}".format(
-            " ".join(map(str, dice_data["digits"])),
-            dice_data["sum"],
-            dice_data["even"],
-            dice_data["odd"]
-        ),
-        "Pasangan digit: {} | digit unik: {}".format(
-            ", ".join(dice_data["pairs"])
-            if dice_data["pairs"]
-            else "tidak ada",
-            dice_data["unique"]
-        ),
-        "Dadu tidak dimasukkan ke prediksi B/K karena "
-        "belum ada data pasangan DICE per game dan "
-        "urutan waktunya belum terverifikasi.",
-        "Bot tidak dapat membaca atau membalik RNG internal Telegram.",
-        "",
-        "Catatan: 20 hasil sangat sedikit; pola acak bisa "
-        "tampak seperti tren. Jangan anggap skor sebagai "
-        "peluang menang yang terjamin."
-    ])
-
-    return "\n".join(lines)
+        # Neutral fallback with a slight shrink toward the full-history rate.
+        p_b = smoothed_rate(seq, prior=0.5, strength=12)
+    # Avoid exaggerated confidence from a tiny sample.
+    p_b = 0.5 + (p_b - 0.5) * 0.72
+    if p_b > 0.5000001:
+        pick = 'B'
+    elif p_b < 0.4999999:
+        pick = 'K'
+    else:
+        # Tie fallback is only a deterministic display choice, not an edge claim.
+        b_count = sum(1 for x in seq if x == 'B')
+        k_count = len(seq) - b_count
+        pick = 'B' if b_count > k_count else 'K'
+    confidence = abs(p_b - 0.5) * 200
+    return pick, p_b, confidence, preds, weights
 
 
-# =========================================================
-# DICE INPUT
-# =========================================================
-
-def extract_dice(text):
-    raw = (text or "").strip()
-
-    match = DICE_RE.search(raw)
-
-    if match:
-        return match.group(1)
-
-    if re.fullmatch(r"\s*\d{2,3}\s*", raw):
-        return re.sub(r"\s+", "", raw)
-
-    return None
+def dice_report(dice):
+    digits = [int(ch) for ch in dice]
+    counts = Counter(digits)
+    parity = '-'.join('G' if x % 2 == 0 else 'A' for x in digits)
+    pairs = [dice[i:i+2] for i in range(len(dice)-1)]
+    pair_text = ', '.join(pairs) if pairs else '-'
+    start_end = dice[0] + dice[-1] if len(dice) > 1 else dice
+    repeated = [str(k) for k, v in counts.items() if v > 1]
+    freq = ', '.join(f'{k}:{counts.get(k, 0)}' for k in range(1, 7))
+    return {
+        'start': dice[0], 'end': dice[-1], 'pairs': pair_text,
+        'start_end': start_end, 'sum': sum(digits), 'parity': parity,
+        'repeat': ', '.join(repeated) if repeated else 'tidak ada', 'freq': freq
+    }
 
 
-# =========================================================
-# MESSAGE HANDLER
-# =========================================================
-
-def handle_message(message):
-    chat = message.get("chat", {})
-    chat_id = chat.get("id")
-    message_id = message.get("message_id")
-    text = message.get("text", "")
-
-    if chat_id is None or not text:
+def process_message(message):
+    chat = message.get('chat') or {}
+    chat_id = chat.get('id')
+    text_in = (message.get('text') or '').strip()
+    if not chat_id or not text_in:
+        return
+    if text_in.startswith('/start') or text_in.startswith('/help'):
+        send_text(chat_id,
+            'DADUGO ' + VERSION + '\n\nKirim 20 history terbaru dengan format GAME 123 : B/K ...\n' +
+            'Bot akan meminta angka dadu terakhir. Balas langsung pesan permintaan itu dengan 2 atau 3 digit angka dadu (1-6).')
         return
 
-    # START
-    if text.strip().startswith("/start"):
-        send_text(
-            chat_id,
-            "🤖 {} aktif.\n\n"
-            "Kirim 20 baris history dengan format:\n"
-            "GAME 675 : K 2-0 7.46\n"
-            "GAME 676 : B 2-1 100.00\n\n"
-            "Setelah itu bot akan meminta angka dadu "
-            "2/3 digit. Balas langsung pesan permintaan tersebut.".format(
-                VERSION
-            ),
-            reply_to=message_id
-        )
-        return
-
-    # Check whether user replied to the dice prompt.
-    reply = message.get("reply_to_message") or {}
-
-    state = decode_state(
-        reply.get("text", "")
-    )
-
+    reply = message.get('reply_to_message') or {}
+    state = decode_state(reply.get('text', ''))
     if state:
-        dice = extract_dice(text)
-
-        if not dice:
-            send_text(
-                chat_id,
-                "Format angka dadu belum valid. "
-                "Kirim tepat 2 atau 3 digit, misalnya "
-                "26 atau 523, dengan membalas pesan ini.\n\n"
-                + encode_state(state),
-                reply_to=message_id,
-                force_reply=True
-            )
+        dice_match = DICE_RE.fullmatch(text_in)
+        if not dice_match:
+            send_text(chat_id, 'Format angka dadu belum valid. Kirim 2 atau 3 digit, setiap digit 1 sampai 6, dengan membalas pesan permintaan angka dadu.')
             return
-
-        send_text(
-            chat_id,
-            format_prediction(state, dice),
-            reply_to=message_id
-        )
+        dice = dice_match.group(1)
+        pick, p_b, confidence, preds, weights = final_prediction(state)
+        dr = dice_report(dice)
+        label = 'BESAR' if pick == 'B' else 'KECIL'
+        confidence_label = 'sangat rendah' if confidence < 3 else ('rendah' if confidence < 7 else 'terbatas')
+        active_models = sorted([(name, w) for name, w in weights.items() if w > 0], key=lambda x: x[1], reverse=True)[:3]
+        model_line = ', '.join(f'{name} {weight*100:.0f}%' for name, weight in active_models) if active_models else 'Belum ada model yang terbukti unggul pada sampel ini'
+        base = baseline_report([g['result'] for g in state])
+        base_line = ' | '.join(f'{name}: {score:.3f}' for name, score in base.items() if score is not None)
+        lines = [
+            'DADUGO ' + VERSION,
+            f'GAME TERAKHIR: {state[-1]["id"]} = {state[-1]["result"]}',
+            f'DADU DITERIMA: {dice}',
+            f'Pola dadu: awal {dr["start"]}, akhir {dr["end"]}, pasangan {dr["pairs"]}, awal-akhir {dr["start_end"]}',
+            f'Jumlah: {dr["sum"]} | ganjil/genap: {dr["parity"]} | angka berulang: {dr["repeat"]}',
+            f'Frekuensi digit: {dr["freq"]}',
+            '',
+            f'PILIHAN FINAL: {label}',
+            f'Estimasi model B: {p_b*100:.1f}% | K: {(1-p_b)*100:.1f}%',
+            f'Kekuatan sinyal: {confidence_label}',
+            f'Model teratas: {model_line}',
+            f'Baseline Brier (lebih kecil lebih baik): {base_line}',
+            '',
+            'Catatan: pola dadu hanya dibaca sebagai diagnostik RNG, tidak dipakai untuk mengklaim prediksi B/K karena tidak ada data pasangan dadu-hasil historis. Prediksi B/K berasal dari history.'
+        ]
+        send_text(chat_id, '\n'.join(lines))
         return
 
-    # Otherwise, parse a new history message.
-    games = parse_history(text)
-
+    games = parse_history(text_in)
     if len(games) < 5:
-        send_text(
-            chat_id,
-            "History belum terbaca. Pastikan tiap baris "
-            "memakai format GAME nomor : B/K ...\n\n"
-            "Contoh:\n"
-            "GAME 675 : K 2-0 7.46\n\n"
-            "Kirim minimal 5 baris; paling baik "
-            "20 baris terbaru.",
-            reply_to=message_id
-        )
+        send_text(chat_id, 'History belum terbaca. Pastikan ada minimal 5 baris seperti: GAME 675 : K 2-0 7.46\nHuruf B/K harus tertulis di setiap baris.')
         return
+    state_text = encode_state(games)
+    prompt = ('History diterima: ' + str(len(games)) + ' game. Game terakhir: ' + str(games[-1]['id']) + ' = ' + games[-1]['result'] +
+              '\nSekarang balas pesan ini dengan angka dadu terakhir (2 atau 3 digit, angka 1-6).\n\n' + state_text)
+    send_text(chat_id, prompt, force_reply=True)
 
-    prompt = (
-        "📥 History {} game diterima.\n\n"
-        "Sekarang balas pesan INI dengan angka dadu "
-        "terakhir 2 atau 3 digit (contoh: 26 atau 523).\n"
-        "Jangan kirim history lagi.\n\n{}"
-    ).format(
-        len(games),
-        encode_state(games)
-    )
-
-    send_text(
-        chat_id,
-        prompt,
-        reply_to=message_id,
-        force_reply=True
-    )
-
-
-# =========================================================
-# VERCEL WEBHOOK
-# File: api/index.py
-# Handler wajib bernama lowercase: handler
-# =========================================================
 
 class handler(BaseHTTPRequestHandler):
-
-    def _send(self, status, body):
-        data = json.dumps(body).encode("utf-8")
-
-        self.send_response(status)
-
-        self.send_header(
-            "Content-Type",
-            "application/json; charset=utf-8"
-        )
-
-        self.send_header(
-            "Content-Length",
-            str(len(data))
-        )
-
+    def _respond(self, code, body):
+        data = json.dumps(body).encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
-        self._send(
-            200,
-            {
-                "status": "Bot webhook aktif",
-                "version": VERSION
-            }
-        )
+        self._respond(200, {'status': 'Bot webhook aktif', 'version': VERSION})
 
     def do_POST(self):
         if WEBHOOK_SECRET:
-            supplied = self.headers.get(
-                "X-Telegram-Bot-Api-Secret-Token",
-                ""
-            )
-
+            supplied = self.headers.get('X-Telegram-Bot-Api-Secret-Token', '')
             if supplied != WEBHOOK_SECRET:
-                self._send(
-                    403,
-                    {
-                        "ok": False,
-                        "error": "forbidden"
-                    }
-                )
+                self._respond(403, {'ok': False})
                 return
-
         try:
-            length = int(
-                self.headers.get("Content-Length", "0")
-            )
-
-            if length <= 0 or length > 1000000:
-                self._send(
-                    400,
-                    {
-                        "ok": False,
-                        "error": "invalid body"
-                    }
-                )
-                return
-
-            update = json.loads(
-                self.rfile.read(length).decode("utf-8")
-            )
-
-            message = (
-                update.get("message")
-                or update.get("edited_message")
-            )
-
-            if message:
-                handle_message(message)
-
-            self._send(
-                200,
-                {"ok": True}
-            )
-
-        except Exception as exc:
-            print(
-                "Dadugo error:",
-                repr(exc)
-            )
-
-            # Hindari Telegram mengulang webhook terus-menerus.
-            self._send(
-                200,
-                {
-                    "ok": False,
-                    "error": "internal"
-                }
-            )
+            length = int(self.headers.get('Content-Length', '0'))
+            update = json.loads(self.rfile.read(length).decode('utf-8'))
+            message = update.get('message') or update.get('edited_message') or {}
+            process_message(message)
+            self._respond(200, {'ok': True, 'version': VERSION})
+        except Exception:
+            self._respond(200, {'ok': True, 'version': VERSION})
 
     def log_message(self, fmt, *args):
         return
